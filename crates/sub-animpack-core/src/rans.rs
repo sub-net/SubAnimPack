@@ -141,9 +141,9 @@ pub fn encode_u32_residuals(values: &[u32]) -> Vec<u8> {
         let sym = classes[i] as usize;
         let freq = u32::from(freqs[sym]);
         let start = u32::from(cdf[sym]);
-        let x_max = ((RANS_L >> PROB_BITS) << 16) * freq;
+        let x_max = u64::from((RANS_L >> PROB_BITS) << 16) * u64::from(freq);
         let mut x = states[lane];
-        if x >= x_max {
+        if u64::from(x) >= x_max {
             rans_words.push((x & 0xFFFF) as u16);
             x >>= 16;
         }
@@ -190,6 +190,9 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
     if n != expected_count {
         return Err(AnimError::CorruptStream("rANS symbol count mismatch"));
     }
+    if n > 6 * crate::MAX_JOINTS * 256 {
+        return Err(AnimError::AllocationLimit);
+    }
     let active_len = bytes[4] as usize;
     let mut pos = 5usize;
     let mut freqs = [0u16; NUM_CLASSES];
@@ -201,7 +204,7 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
         let sym = bytes[pos] as usize;
         let f = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
         pos += 3;
-        if sym >= NUM_CLASSES || f == 0 {
+        if sym >= NUM_CLASSES || f == 0 || freqs[sym] != 0 {
             return Err(AnimError::CorruptStream("invalid rANS symbol frequency"));
         }
         freqs[sym] = f;
@@ -219,6 +222,9 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
     for slot in &mut states {
         *slot = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
         pos += 4;
+    }
+    if states.iter().any(|&s| s < RANS_L) {
+        return Err(AnimError::CorruptStream("invalid rANS state"));
     }
     let word_cnt =
         u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
@@ -272,6 +278,11 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
         *cls_slot = sym;
     }
 
+    if word_idx != word_cnt || states != [RANS_L; 4] {
+        return Err(AnimError::CorruptStream(
+            "unused words or invalid terminal state",
+        ));
+    }
     // Reconstruct extra bits in forward order.
     let extra_bytes = &bytes[extra_start..extra_end];
     let mut epos = 0usize;
@@ -301,6 +312,9 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
         }
         let (_, val) = join_class(cls, extra);
         out.push(val);
+    }
+    if epos != extra_len || bit_acc != 0 {
+        return Err(AnimError::CorruptStream("unused extra bits"));
     }
     Ok(out)
 }

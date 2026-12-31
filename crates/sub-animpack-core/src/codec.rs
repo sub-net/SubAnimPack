@@ -1,545 +1,401 @@
-//! Closed-loop log-map curve coding, hierarchical FK bone-tip error thinning,
-//! optional DCT-II transform coding, smallest-3 fast seek encoding, and block decoders.
-
-use alloc::vec;
-use alloc::vec::Vec;
-use core::f32::consts::PI;
-
-use crate::math::{vec3_dist, vec3_lerp, zigzag_decode, zigzag_encode, Quat};
+//! Independent log-map and fixed-width seek blocks.
+use crate::math::{vec3_dist, zigzag_decode, zigzag_encode, Mat4, Quat};
 use crate::rans::{decode_u32_residuals, encode_u32_residuals};
 use crate::rig::{JointTransform, SkeletonDef};
-use crate::{AnimError, CodecProfile, ErrorContract};
+use crate::{AnimError, CodecProfile, ErrorContract, MAX_JOINTS};
+use alloc::{vec, vec::Vec};
 
-#[inline]
-fn quant_step_for_joint(skel: &SkeletonDef, j: usize, tol_pos_m: f32) -> (f32, f32) {
-    let reach = skel.joints[j].descendant_reach_m.max(0.05);
-    let pos_step = (tol_pos_m * 0.25).max(1e-6);
-    let rot_step = ((tol_pos_m * 0.25) / reach).max(1e-5);
-    (pos_step, rot_step)
+fn quantize(x: f32, step: f32) -> Result<i32, AnimError> {
+    let q = libm::roundf(x / step);
+    // i32::MAX rounds up to 2^31 in f32.
+    if !(-2147483648.0..2147483648.0).contains(&q) {
+        return Err(AnimError::InvalidParameter("residual exceeds i32 range"));
+    }
+    Ok(q as i32)
 }
 
-fn dct_1d(input: &[f32], out: &mut [f32]) {
-    let n = input.len();
-    let nf = n as f32;
-    let scale0 = libm::sqrtf(1.0 / nf);
-    let scalek = libm::sqrtf(2.0 / nf);
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
-        let mut sum = 0.0f32;
-        for (t, &x) in input.iter().enumerate() {
-            sum += x * libm::cosf(PI * (t as f32 + 0.5) * (k as f32) / nf);
+fn basis(n: usize) -> Vec<f32> {
+    let nf = n as f64;
+    let mut matrix = Vec::with_capacity(n * n);
+    for k in 0..n {
+        let scale = libm::sqrt(if k == 0 { 1.0 } else { 2.0 } / nf);
+        for t in 0..n {
+            matrix.push(
+                (scale * libm::cos(core::f64::consts::PI * (t as f64 + 0.5) * k as f64 / nf))
+                    as f32,
+            );
         }
-        *slot = sum * if k == 0 { scale0 } else { scalek };
+    }
+    matrix
+}
+
+// Row-major time x tracks. Keep the sum order identical in both directions.
+fn transform(matrix: &[f32], input: &[f32], tracks: usize, inverse: bool) -> Vec<f32> {
+    let n = input.len() / tracks;
+    let mut out = vec![0.; input.len()];
+    for (i, row) in out.chunks_exact_mut(tracks).enumerate() {
+        for (j, src) in input.chunks_exact(tracks).enumerate() {
+            let scale = matrix[if inverse { j * n + i } else { i * n + j }];
+            for (dst, x) in row.iter_mut().zip(src) {
+                *dst += scale * x;
+            }
+        }
+    }
+    out
+}
+
+fn predict(i: usize, last: f32, older: f32) -> f32 {
+    match i {
+        0 => 0.,
+        1 => last,
+        _ => 2. * last - older,
     }
 }
 
-fn idct_1d(coeffs: &[f32], out: &mut [f32]) {
-    let n = coeffs.len();
-    let nf = n as f32;
-    let scale0 = libm::sqrtf(1.0 / nf);
-    let scalek = libm::sqrtf(2.0 / nf);
-    for (t, slot) in out.iter_mut().enumerate().take(n) {
-        let mut sum = 0.0f32;
-        for (k, &c) in coeffs.iter().enumerate() {
-            let s = if k == 0 { scale0 } else { scalek };
-            sum += s * c * libm::cosf(PI * (t as f32 + 0.5) * (k as f32) / nf);
+fn pose(a: &[f32], b: &[f32], alpha: f32, out: &mut [JointTransform]) -> Result<(), AnimError> {
+    for ((x, y), jt) in a.chunks_exact(6).zip(b.chunks_exact(6)).zip(out) {
+        let at = |i: usize| x[i] + (y[i] - x[i]) * alpha;
+        let r = [at(3), at(4), at(5)];
+        if !r.iter().all(|v| v.abs() <= 4.) {
+            return Err(AnimError::CorruptStream("invalid log rotation"));
         }
-        *slot = sum;
+        *jt = JointTransform {
+            translation: [at(0), at(1), at(2)],
+            rotation: Quat::from_log_map(r),
+        };
+        if !jt.valid() {
+            return Err(AnimError::CorruptStream("invalid decoded transform"));
+        }
+    }
+    Ok(())
+}
+
+fn reconstruct(
+    values: &[f32],
+    keys: &[usize],
+    jn: usize,
+    n: usize,
+) -> Result<Vec<JointTransform>, AnimError> {
+    let mut frames = vec![JointTransform::default(); jn * n];
+    let row = |i: usize| &values[i * jn * 6..(i + 1) * jn * 6];
+    let mut seg = 0;
+    for (t, frame) in frames.chunks_exact_mut(jn).enumerate() {
+        if seg + 1 < keys.len() && keys[seg + 1] == t {
+            seg += 1;
+        }
+        if keys[seg] == t {
+            pose(row(seg), row(seg), 0., frame)?;
+        } else {
+            let alpha = (t - keys[seg]) as f32 / (keys[seg + 1] - keys[seg]) as f32;
+            pose(row(seg), row(seg + 1), alpha, frame)?;
+        }
+    }
+    Ok(frames)
+}
+
+// Squared quaternion chord after sign alignment. A dot/acos test loses
+// all resolution near the default 100 microradian threshold in f32.
+fn chord2(a: Quat, b: Quat) -> f64 {
+    let vec = |q: Quat| [q.x, q.y, q.z, q.w].map(f64::from);
+    let a = vec(a);
+    let b = vec(b);
+    let dot = |u: [f64; 4], v: [f64; 4]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2] + u[3] * v[3];
+    let ra = 1. / libm::sqrt(dot(a, a));
+    let rb = libm::copysign(1. / libm::sqrt(dot(b, b)), dot(a, b));
+    let d = core::array::from_fn(|i| a[i] * ra - b[i] * rb);
+    dot(d, d)
+}
+
+struct ErrorCheck<'a> {
+    skeleton: &'a SkeletonDef,
+    source: &'a [JointTransform],
+    positions: Vec<[f32; 3]>,
+    scratch: Vec<Mat4>,
+    pos_tol: f32,
+    chord_limit: f64,
+}
+
+impl ErrorCheck<'_> {
+    fn error(&mut self, t: usize, local: &[JointTransform]) -> Result<f64, AnimError> {
+        self.skeleton.compute_fk(local, &mut self.scratch)?;
+        let mut worst = 0f64;
+        for (j, (joint, m)) in local.iter().zip(&self.scratch).enumerate() {
+            let idx = t * local.len() + j;
+            let dist = vec3_dist(self.positions[idx], m.translation());
+            if !dist.is_finite() {
+                return Err(AnimError::InvalidParameter("non-finite FK distance"));
+            }
+            let ratio = f64::from(dist) / f64::from(self.pos_tol);
+            worst = worst
+                .max(ratio * ratio)
+                .max(chord2(self.source[idx].rotation, joint.rotation) / self.chord_limit);
+        }
+        Ok(worst)
     }
 }
 
-/// Encode one independent seek block (`block_frames` frames x `joint_count` joints).
+/// Encode one independent seek block. Fast fixed-width profiles do not
+/// promise the log-map profile's position and rotation bounds.
 pub fn encode_seek_block(
     skel: &SkeletonDef,
     block_frames: &[JointTransform],
     frame_count: usize,
     profile: CodecProfile,
     contract: ErrorContract,
+    rot_tol_rad: f32,
     use_ortho_dct: bool,
 ) -> Result<(Vec<u8>, u32), AnimError> {
+    skel.validate()?;
     let jn = skel.joints.len();
-    if frame_count == 0 || block_frames.len() != frame_count * jn {
-        return Err(AnimError::InvalidParameter("seek block size mismatch"));
+    let n = frame_count;
+    if !(1..=256).contains(&n)
+        || block_frames.len() != n * jn
+        || block_frames.iter().any(|jt| !jt.valid())
+    {
+        return Err(AnimError::InvalidParameter(
+            "invalid seek block dimensions or transforms",
+        ));
     }
-
-    match profile {
-        CodecProfile::Smallest3_48B => {
-            let mut out = Vec::with_capacity(frame_count * jn * 18);
-            for ft in block_frames {
-                for v in ft.translation {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out.extend_from_slice(&ft.rotation.pack_smallest3_48());
+    let pos_tol = match contract {
+        ErrorContract::WorstCasePerJoint { pos_tol_m }
+        | ErrorContract::MeanPerClip { pos_tol_m } => pos_tol_m,
+        ErrorContract::FastSmallest3 { .. } if profile != CodecProfile::LogMapRans => 1.,
+        _ => return Err(AnimError::InvalidParameter("invalid log-map contract")),
+    };
+    if !pos_tol.is_finite() || pos_tol <= 0. || !rot_tol_rad.is_finite() || rot_tol_rad <= 0. {
+        return Err(AnimError::InvalidParameter("invalid tolerance"));
+    }
+    if profile != CodecProfile::LogMapRans {
+        let mut out = Vec::with_capacity(n * jn * stride(profile));
+        for ft in block_frames {
+            for v in ft.translation {
+                out.extend_from_slice(&v.to_le_bytes());
             }
-            Ok((out, 1))
-        }
-        CodecProfile::Smallest3_32B => {
-            let mut out = Vec::with_capacity(frame_count * jn * 16);
-            for ft in block_frames {
-                for v in ft.translation {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
+            if profile == CodecProfile::Smallest3_48B {
+                out.extend_from_slice(&ft.rotation.pack_smallest3_48());
+            } else {
                 out.extend_from_slice(&ft.rotation.pack_smallest3_32());
             }
-            Ok((out, 1))
         }
-        CodecProfile::LogMapRans => {
-            let (tol_pos_m, is_mean) = match contract {
-                ErrorContract::WorstCasePerJoint { pos_tol_m } => (pos_tol_m.max(1e-6), false),
-                ErrorContract::MeanPerClip { pos_tol_m } => (pos_tol_m.max(1e-6), true),
-                ErrorContract::FastSmallest3 { .. } => (1e-4, false),
-            };
-            let _ = is_mean;
+        return Ok((out, 1));
+    }
 
-            // Convert every track to hemisphere-continuous translation + log-map `so(3)` curves.
-            // 6 sub-tracks per joint: tx, ty, tz, rx, ry, rz.
-            let num_tracks = jn * 6;
-            let mut curves = vec![0.0f32; num_tracks * frame_count];
-            for j in 0..jn {
-                let mut prev_q = block_frames[j].rotation.normalize();
-                for t in 0..frame_count {
-                    let ft = block_frames[t * jn + j];
-                    let q = if t == 0 {
-                        prev_q
-                    } else {
-                        ft.rotation.normalize().align_to(prev_q)
-                    };
-                    prev_q = q;
-                    let r = q.to_log_map();
-                    let base = j * 6 * frame_count;
-                    curves[base + t] = ft.translation[0];
-                    curves[base + frame_count + t] = ft.translation[1];
-                    curves[base + 2 * frame_count + t] = ft.translation[2];
-                    curves[base + 3 * frame_count + t] = r[0];
-                    curves[base + 4 * frame_count + t] = r[1];
-                    curves[base + 5 * frame_count + t] = r[2];
+    let tracks = jn * 6;
+    let mut curves = Vec::with_capacity(n * tracks);
+    for ft in block_frames {
+        curves.extend_from_slice(&ft.translation);
+        curves.extend_from_slice(&ft.rotation.to_log_map());
+    }
+    let mut steps = Vec::with_capacity(tracks);
+    for jd in &skel.joints {
+        let ps = pos_tol * 0.25;
+        let rs = (ps / jd.descendant_reach_m.max(0.05)).min(rot_tol_rad * 0.5);
+        steps.extend_from_slice(&[ps, ps, ps, rs, rs, rs]);
+    }
+    let mut scratch = vec![Mat4::IDENTITY; jn];
+    let mut positions = Vec::with_capacity(n * jn);
+    for frame in block_frames.chunks_exact(jn) {
+        skel.compute_fk(frame, &mut scratch)?;
+        positions.extend(scratch.iter().map(|m| m.translation()));
+    }
+    let mut check = ErrorCheck {
+        skeleton: skel,
+        source: block_frames,
+        positions,
+        scratch,
+        pos_tol,
+        chord_limit: {
+            let s = libm::sin(f64::from(rot_tol_rad.min(core::f32::consts::PI)) * 0.25);
+            4. * s * s
+        },
+    };
+    let dct = use_ortho_dct;
+    let mut kept = vec![dct; n];
+    kept[0] = true;
+    kept[n - 1] = true;
+    let matrix = if dct { basis(n) } else { Vec::new() };
+    if dct {
+        curves = transform(&matrix, &curves, tracks, false);
+    } else {
+        // Split only changed intervals. This is a proposal, never the acceptance test.
+        let mut pending = vec![(0, n - 1)];
+        let mut local = vec![JointTransform::default(); jn];
+        let row = |i: usize| &curves[i * tracks..(i + 1) * tracks];
+        while let Some((lo, hi)) = pending.pop() {
+            let mut worst = 1.;
+            let mut split = None;
+            for t in lo + 1..hi {
+                pose(
+                    row(lo),
+                    row(hi),
+                    (t - lo) as f32 / (hi - lo) as f32,
+                    &mut local,
+                )?;
+                let error = check.error(t, &local)?;
+                if error > worst {
+                    worst = error;
+                    split = Some(t);
                 }
             }
-
-            // Compute step sizes per track.
-            let mut steps = vec![1e-4f32; num_tracks];
-            for j in 0..jn {
-                let (ps, rs) = quant_step_for_joint(skel, j, tol_pos_m);
-                steps[j * 6] = ps;
-                steps[j * 6 + 1] = ps;
-                steps[j * 6 + 2] = ps;
-                steps[j * 6 + 3] = rs;
-                steps[j * 6 + 4] = rs;
-                steps[j * 6 + 5] = rs;
+            if let Some(t) = split {
+                kept[t] = true;
+                pending.extend([(lo, t), (t, hi)]);
             }
-
-            // Evaluate reference FK positions for closed-loop bone-tip key thinning.
-            let mut ref_pos = vec![[0.0f32; 3]; frame_count * jn];
-            for t in 0..frame_count {
-                skel.compute_fk_positions(
-                    &block_frames[t * jn..(t + 1) * jn],
-                    &mut ref_pos[t * jn..(t + 1) * jn],
-                );
-            }
-
-            // Optionally apply DCT-II per sub-track when TRANSFORM_ORTHO flag is enabled.
-            if use_ortho_dct {
-                let mut zz_all = Vec::with_capacity(num_tracks * frame_count);
-                let mut dct_tmp = vec![0.0f32; frame_count];
-                for tr in 0..num_tracks {
-                    let src = &curves[tr * frame_count..(tr + 1) * frame_count];
-                    dct_1d(src, &mut dct_tmp);
-                    let inv_step = 1.0 / steps[tr];
-                    for &c in &dct_tmp {
-                        let q = libm::roundf(c * inv_step) as i32;
-                        zz_all.push(zigzag_encode(q));
-                    }
-                }
-                let rans = encode_u32_residuals(&zz_all);
-                let mut out = Vec::with_capacity(1 + 4 + num_tracks * 4 + rans.len());
-                out.push(1u8); // DCT mode marker
-                out.extend_from_slice(&(frame_count as u32).to_le_bytes());
-                for s in &steps {
-                    out.extend_from_slice(&s.to_le_bytes());
-                }
-                out.extend_from_slice(&rans);
-                return Ok((out, 1));
-            }
-
-            // Closed-loop quantized key selection: start with endpoints kept, add worst violating
-            // frame until every frame stays inside the joint tolerance (zero drift!).
-            let mut kept = vec![false; frame_count];
-            kept[0] = true;
-            if frame_count > 1 {
-                kept[frame_count - 1] = true;
-            }
-
-            let mut recon_local = vec![JointTransform::default(); jn];
-            let mut recon_pos = vec![[0.0f32; 3]; jn];
-            let eval_curve = |t: usize, kept: &[bool], out_local: &mut [JointTransform]| {
-                let mut prev = t;
-                while prev > 0 && !kept[prev] {
-                    prev -= 1;
-                }
-                let mut next = t;
-                while next + 1 < frame_count && !kept[next] {
-                    next += 1;
-                }
-                let alpha = if next == prev {
-                    0.0
-                } else {
-                    (t - prev) as f32 / (next - prev) as f32
-                };
-                for (j, slot) in out_local.iter_mut().enumerate().take(jn) {
-                    let base = j * 6 * frame_count;
-                    let tx0 = curves[base + prev];
-                    let ty0 = curves[base + frame_count + prev];
-                    let tz0 = curves[base + 2 * frame_count + prev];
-                    let tx1 = curves[base + next];
-                    let ty1 = curves[base + frame_count + next];
-                    let tz1 = curves[base + 2 * frame_count + next];
-                    let rx0 = curves[base + 3 * frame_count + prev];
-                    let ry0 = curves[base + 4 * frame_count + prev];
-                    let rz0 = curves[base + 5 * frame_count + prev];
-                    let rx1 = curves[base + 3 * frame_count + next];
-                    let ry1 = curves[base + 4 * frame_count + next];
-                    let rz1 = curves[base + 5 * frame_count + next];
-                    let r = vec3_lerp([rx0, ry0, rz0], [rx1, ry1, rz1], alpha);
-                    *slot = JointTransform {
-                        translation: vec3_lerp([tx0, ty0, tz0], [tx1, ty1, tz1], alpha),
-                        rotation: Quat::from_log_map(r),
-                    };
-                }
-            };
-
-            // Iteratively insert frames exceeding tolerance.
-            let target_err = tol_pos_m * 0.72;
-            loop {
-                let mut worst_t = None;
-                let mut worst_err = 0.0f32;
-                let mut err_sum = 0.0f64;
-                let mut err_cnt = 0usize;
-                for t in 0..frame_count {
-                    if kept[t] {
-                        continue;
-                    }
-                    eval_curve(t, &kept, &mut recon_local);
-                    skel.compute_fk_positions(&recon_local, &mut recon_pos);
-                    for j in 0..jn {
-                        let e = vec3_dist(recon_pos[j], ref_pos[t * jn + j]);
-                        err_sum += f64::from(e);
-                        err_cnt += 1;
-                        if e > worst_err {
-                            worst_err = e;
-                            worst_t = Some(t);
-                        }
-                    }
-                }
-                let stop = if let ErrorContract::MeanPerClip { .. } = contract {
-                    err_cnt == 0 || (err_sum / err_cnt as f64) <= f64::from(target_err)
-                } else {
-                    worst_err <= target_err
-                };
-                if stop {
-                    break;
-                }
-                match worst_t {
-                    Some(wt) => kept[wt] = true,
-                    None => break,
-                }
-            }
-
-            let key_indices: Vec<usize> = kept
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &k)| k.then_some(i))
-                .collect();
-            let k_cnt = key_indices.len();
-
-            // Closed-loop predictive quantization on kept key values.
-            let mut zz_all = Vec::with_capacity(num_tracks * k_cnt);
-            for (tr, &step) in steps.iter().enumerate().take(num_tracks) {
-                let inv_step = 1.0 / step;
-                let base = tr * frame_count;
-                let mut qhat_prev1 = 0.0f32;
-                let mut qhat_prev2 = 0.0f32;
-                for (ki, &t) in key_indices.iter().enumerate() {
-                    let pred = if ki == 0 {
-                        0.0
-                    } else if ki == 1 {
-                        qhat_prev1
-                    } else {
-                        2.0 * qhat_prev1 - qhat_prev2
-                    };
-                    let x = curves[base + t];
-                    let dq = libm::roundf((x - pred) * inv_step) as i32;
-                    let qhat = pred + (dq as f32) * step;
-                    qhat_prev2 = qhat_prev1;
-                    qhat_prev1 = qhat;
-                    zz_all.push(zigzag_encode(dq));
-                }
-            }
-
-            let mask_bytes = frame_count.div_ceil(8);
-            let mut mask = vec![0u8; mask_bytes];
-            for &t in &key_indices {
-                mask[t >> 3] |= 1u8 << (t & 7);
-            }
-
-            let rans = encode_u32_residuals(&zz_all);
-            let mut out = Vec::with_capacity(1 + 4 + mask_bytes + num_tracks * 4 + rans.len());
-            out.push(0u8); // Key-thinned closed-loop log-map mode marker
-            out.extend_from_slice(&(frame_count as u32).to_le_bytes());
-            out.extend_from_slice(&mask);
-            for s in &steps {
-                out.extend_from_slice(&s.to_le_bytes());
-            }
-            out.extend_from_slice(&rans);
-            Ok((out, k_cnt as u32))
         }
     }
+
+    // Every retained key and every interpolated frame must pass on the
+    // exact decoder reconstruction. The stronger per-joint test also
+    // implies the mean contract for every clip, including short tails.
+    for _ in 0..16 {
+        if steps.iter().any(|&v| v <= 0. || !v.is_finite()) {
+            break;
+        }
+        let keys: Vec<_> = (0..n).filter(|&t| kept[t]).collect();
+        let mut residuals = Vec::with_capacity(tracks * keys.len());
+        let mut values = vec![0.; tracks * keys.len()];
+        for (tr, &step) in steps.iter().enumerate() {
+            let (mut last, mut older) = (0., 0.);
+            for (i, &t) in keys.iter().enumerate() {
+                let pred = if dct { 0. } else { predict(i, last, older) };
+                let q = quantize(curves[t * tracks + tr] - pred, step)?;
+                older = last;
+                last = pred + q as f32 * step;
+                values[i * tracks + tr] = last;
+                residuals.push(zigzag_encode(q));
+            }
+        }
+        if dct {
+            values = transform(&matrix, &values, tracks, true);
+        }
+        let decoded = reconstruct(&values, &keys, jn, n)?;
+        let mut refine = false;
+        let mut added = false;
+        for (t, local) in decoded.chunks_exact(jn).enumerate() {
+            if check.error(t, local)? > 1. {
+                if kept[t] {
+                    refine = true;
+                } else {
+                    kept[t] = true;
+                    added = true;
+                }
+            }
+        }
+        if refine {
+            for step in &mut steps {
+                *step *= 0.5;
+            }
+        }
+        if refine || added {
+            continue;
+        }
+        let mut out = vec![u8::from(dct)];
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        if !dct {
+            out.resize(5 + n.div_ceil(8), 0);
+            for &t in &keys {
+                out[5 + t / 8] |= 1 << (t % 8);
+            }
+        }
+        for step in steps {
+            out.extend_from_slice(&step.to_le_bytes());
+        }
+        out.extend_from_slice(&encode_u32_residuals(&residuals));
+        return Ok((out, if dct { 1 } else { keys.len() as u32 }));
+    }
+    Err(AnimError::InvalidParameter(
+        "unrepresentable error tolerance",
+    ))
 }
 
-/// Decode one full seek block back into `frame_count * joint_count` local transforms.
+pub(crate) fn stride(profile: CodecProfile) -> usize {
+    if profile == CodecProfile::Smallest3_48B {
+        18
+    } else {
+        16
+    }
+}
+pub(crate) fn decode_fixed(
+    bytes: &[u8],
+    profile: CodecProfile,
+    out: &mut [JointTransform],
+) -> Result<(), AnimError> {
+    let size = stride(profile);
+    if bytes.len() != out.len() * size {
+        return Err(AnimError::CorruptStream("smallest3 block size mismatch"));
+    }
+    for (jt, b) in out.iter_mut().zip(bytes.chunks_exact(size)) {
+        jt.translation =
+            core::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()));
+        jt.rotation = if size == 18 {
+            Quat::unpack_smallest3_48(b[12..].try_into().unwrap())
+        } else {
+            Quat::unpack_smallest3_32(b[12..].try_into().unwrap())
+        };
+        if !jt.valid() {
+            return Err(AnimError::CorruptStream("invalid smallest3 transform"));
+        }
+    }
+    Ok(())
+}
+
+/// Decode a full independent block into frame-major local transforms.
 pub fn decode_seek_block(
     bytes: &[u8],
     joint_count: usize,
     frame_count: usize,
     profile: CodecProfile,
 ) -> Result<Vec<JointTransform>, AnimError> {
-    if frame_count == 0 || joint_count == 0 {
-        return Err(AnimError::InvalidParameter("empty seek block"));
+    let (jn, n) = (joint_count, frame_count);
+    if !(1..=256).contains(&n) || !(1..=MAX_JOINTS).contains(&jn) {
+        return Err(AnimError::AllocationLimit);
     }
-    match profile {
-        CodecProfile::Smallest3_48B => {
-            let expected = frame_count * joint_count * 18;
-            if bytes.len() != expected {
-                return Err(AnimError::CorruptStream("smallest3_48 block size mismatch"));
-            }
-            let mut out = Vec::with_capacity(frame_count * joint_count);
-            for i in 0..frame_count * joint_count {
-                let off = i * 18;
-                let tx = f32::from_le_bytes([
-                    bytes[off],
-                    bytes[off + 1],
-                    bytes[off + 2],
-                    bytes[off + 3],
-                ]);
-                let ty = f32::from_le_bytes([
-                    bytes[off + 4],
-                    bytes[off + 5],
-                    bytes[off + 6],
-                    bytes[off + 7],
-                ]);
-                let tz = f32::from_le_bytes([
-                    bytes[off + 8],
-                    bytes[off + 9],
-                    bytes[off + 10],
-                    bytes[off + 11],
-                ]);
-                let q = Quat::unpack_smallest3_48([
-                    bytes[off + 12],
-                    bytes[off + 13],
-                    bytes[off + 14],
-                    bytes[off + 15],
-                    bytes[off + 16],
-                    bytes[off + 17],
-                ]);
-                out.push(JointTransform {
-                    translation: [tx, ty, tz],
-                    rotation: q,
-                });
-            }
-            Ok(out)
+    if profile != CodecProfile::LogMapRans {
+        if bytes.len() != jn * n * stride(profile) {
+            return Err(AnimError::CorruptStream("smallest3 block size mismatch"));
         }
-        CodecProfile::Smallest3_32B => {
-            let expected = frame_count * joint_count * 16;
-            if bytes.len() != expected {
-                return Err(AnimError::CorruptStream("smallest3_32 block size mismatch"));
-            }
-            let mut out = Vec::with_capacity(frame_count * joint_count);
-            for i in 0..frame_count * joint_count {
-                let off = i * 16;
-                let tx = f32::from_le_bytes([
-                    bytes[off],
-                    bytes[off + 1],
-                    bytes[off + 2],
-                    bytes[off + 3],
-                ]);
-                let ty = f32::from_le_bytes([
-                    bytes[off + 4],
-                    bytes[off + 5],
-                    bytes[off + 6],
-                    bytes[off + 7],
-                ]);
-                let tz = f32::from_le_bytes([
-                    bytes[off + 8],
-                    bytes[off + 9],
-                    bytes[off + 10],
-                    bytes[off + 11],
-                ]);
-                let q = Quat::unpack_smallest3_32([
-                    bytes[off + 12],
-                    bytes[off + 13],
-                    bytes[off + 14],
-                    bytes[off + 15],
-                ]);
-                out.push(JointTransform {
-                    translation: [tx, ty, tz],
-                    rotation: q,
-                });
-            }
-            Ok(out)
-        }
-        CodecProfile::LogMapRans => {
-            if bytes.len() < 5 {
-                return Err(AnimError::TruncatedInput);
-            }
-            let mode = bytes[0];
-            let stored_frames =
-                u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
-            if stored_frames != frame_count {
-                return Err(AnimError::CorruptStream("seek block frame count mismatch"));
-            }
-            let num_tracks = joint_count * 6;
-            let mut pos = 5usize;
-
-            if mode == 1 {
-                // DCT-II ortho mode
-                let steps_end = pos
-                    .checked_add(num_tracks * 4)
-                    .ok_or(AnimError::TruncatedInput)?;
-                if steps_end > bytes.len() {
-                    return Err(AnimError::TruncatedInput);
-                }
-                let mut steps = Vec::with_capacity(num_tracks);
-                for tr in 0..num_tracks {
-                    let o = pos + tr * 4;
-                    steps.push(f32::from_le_bytes([
-                        bytes[o],
-                        bytes[o + 1],
-                        bytes[o + 2],
-                        bytes[o + 3],
-                    ]));
-                }
-                let zz = decode_u32_residuals(&bytes[steps_end..], num_tracks * frame_count)?;
-                let mut curves = vec![0.0f32; num_tracks * frame_count];
-                let mut coeffs = vec![0.0f32; frame_count];
-                let mut vals = vec![0.0f32; frame_count];
-                for tr in 0..num_tracks {
-                    for k in 0..frame_count {
-                        coeffs[k] = zigzag_decode(zz[tr * frame_count + k]) as f32 * steps[tr];
-                    }
-                    idct_1d(&coeffs, &mut vals);
-                    curves[tr * frame_count..(tr + 1) * frame_count].copy_from_slice(&vals);
-                }
-                let mut out = Vec::with_capacity(frame_count * joint_count);
-                for t in 0..frame_count {
-                    for j in 0..joint_count {
-                        let b = j * 6 * frame_count;
-                        out.push(JointTransform {
-                            translation: [
-                                curves[b + t],
-                                curves[b + frame_count + t],
-                                curves[b + 2 * frame_count + t],
-                            ],
-                            rotation: Quat::from_log_map([
-                                curves[b + 3 * frame_count + t],
-                                curves[b + 4 * frame_count + t],
-                                curves[b + 5 * frame_count + t],
-                            ]),
-                        });
-                    }
-                }
-                return Ok(out);
-            }
-
-            if mode != 0 {
-                return Err(AnimError::CorruptStream("unknown seek block mode"));
-            }
-
-            let mask_bytes = frame_count.div_ceil(8);
-            let steps_start = pos
-                .checked_add(mask_bytes)
-                .ok_or(AnimError::TruncatedInput)?;
-            let steps_end = steps_start
-                .checked_add(num_tracks * 4)
-                .ok_or(AnimError::TruncatedInput)?;
-            if steps_end > bytes.len() {
-                return Err(AnimError::TruncatedInput);
-            }
-            let mask = &bytes[pos..steps_start];
-            let mut key_indices = Vec::new();
-            for t in 0..frame_count {
-                if (mask[t >> 3] & (1u8 << (t & 7))) != 0 {
-                    key_indices.push(t);
-                }
-            }
-            if key_indices.is_empty() || key_indices[0] != 0 {
-                return Err(AnimError::CorruptStream(
-                    "missing initial keyframe in seek block",
-                ));
-            }
-            pos = steps_start;
-            let mut steps = Vec::with_capacity(num_tracks);
-            for tr in 0..num_tracks {
-                let o = pos + tr * 4;
-                steps.push(f32::from_le_bytes([
-                    bytes[o],
-                    bytes[o + 1],
-                    bytes[o + 2],
-                    bytes[o + 3],
-                ]));
-            }
-
-            let k_cnt = key_indices.len();
-            let zz = decode_u32_residuals(&bytes[steps_end..], num_tracks * k_cnt)?;
-            let mut key_vals = vec![0.0f32; num_tracks * k_cnt];
-            for tr in 0..num_tracks {
-                let step = steps[tr];
-                let mut prev1 = 0.0f32;
-                let mut prev2 = 0.0f32;
-                for ki in 0..k_cnt {
-                    let pred = if ki == 0 {
-                        0.0
-                    } else if ki == 1 {
-                        prev1
-                    } else {
-                        2.0 * prev1 - prev2
-                    };
-                    let dq = zigzag_decode(zz[tr * k_cnt + ki]) as f32;
-                    let val = pred + dq * step;
-                    prev2 = prev1;
-                    prev1 = val;
-                    key_vals[tr * k_cnt + ki] = val;
-                }
-            }
-
-            // Reconstruct all frames in the block via deterministic key interpolation.
-            let mut out = Vec::with_capacity(frame_count * joint_count);
-            let mut seg = 0usize;
-            for t in 0..frame_count {
-                while seg + 1 < k_cnt && key_indices[seg + 1] <= t {
-                    seg += 1;
-                }
-                let k0 = seg;
-                let k1 = (seg + 1).min(k_cnt - 1);
-                let t0 = key_indices[k0];
-                let t1 = key_indices[k1];
-                let alpha = if t1 == t0 {
-                    0.0
-                } else {
-                    (t - t0) as f32 / (t1 - t0) as f32
-                };
-                for j in 0..joint_count {
-                    let get = |sub: usize, ki: usize| key_vals[(j * 6 + sub) * k_cnt + ki];
-                    let tx = get(0, k0) + (get(0, k1) - get(0, k0)) * alpha;
-                    let ty = get(1, k0) + (get(1, k1) - get(1, k0)) * alpha;
-                    let tz = get(2, k0) + (get(2, k1) - get(2, k0)) * alpha;
-                    let rx = get(3, k0) + (get(3, k1) - get(3, k0)) * alpha;
-                    let ry = get(4, k0) + (get(4, k1) - get(4, k0)) * alpha;
-                    let rz = get(5, k0) + (get(5, k1) - get(5, k0)) * alpha;
-                    out.push(JointTransform {
-                        translation: [tx, ty, tz],
-                        rotation: Quat::from_log_map([rx, ry, rz]),
-                    });
-                }
-            }
-            Ok(out)
+        let mut out = vec![JointTransform::default(); jn * n];
+        decode_fixed(bytes, profile, &mut out)?;
+        return Ok(out);
+    }
+    let tracks = jn * 6;
+    if bytes.len() < 5
+        || bytes[0] > 1
+        || u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize != n
+    {
+        return Err(AnimError::CorruptStream("invalid seek block header"));
+    }
+    let dct = bytes[0] == 1;
+    let start = 5 + if dct { 0 } else { n.div_ceil(8) };
+    let end = start + tracks * 4;
+    if bytes.len() < end {
+        return Err(AnimError::TruncatedInput);
+    }
+    let keys: Vec<_> = (0..n)
+        .filter(|&t| dct || bytes[5 + t / 8] & (1 << (t % 8)) != 0)
+        .collect();
+    if keys.first() != Some(&0) || keys.last() != Some(&(n - 1)) {
+        return Err(AnimError::CorruptStream("missing endpoint key"));
+    }
+    let steps = bytes[start..end]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    if steps.clone().any(|s| !s.is_finite() || s <= 0.) {
+        return Err(AnimError::CorruptStream("invalid quantization step"));
+    }
+    let residuals = decode_u32_residuals(&bytes[end..], tracks * keys.len())?;
+    let mut values = vec![0.; residuals.len()];
+    for (tr, (step, track)) in steps.zip(residuals.chunks_exact(keys.len())).enumerate() {
+        let (mut last, mut older) = (0., 0.);
+        for (i, &r) in track.iter().enumerate() {
+            let pred = if dct { 0. } else { predict(i, last, older) };
+            older = last;
+            last = pred + zigzag_decode(r) as f32 * step;
+            values[i * tracks + tr] = last;
         }
     }
+    if dct {
+        values = transform(&basis(n), &values, tracks, true);
+    }
+    reconstruct(&values, &keys, jn, n)
 }

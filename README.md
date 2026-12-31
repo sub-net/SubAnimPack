@@ -9,8 +9,16 @@
 - **Fast random-access `SMALLEST3_48B` (14-bit) and `SMALLEST3_32B` (10-bit) modes** for zero-entropy pose decoding.
 - **Optional `TRANSFORM_ORTHO` clip-matrix DCT transform coding** for dense archival motion sets.
 - **O(1) seek blocks** and SoA batch pose evaluation (`sample_pose_batch`).
-- **Portable GPU backend (`sub-animpack-wgpu`)** validating WGSL FK and linear-blend skinning under `naga::valid::Capabilities::empty()`.
+- **Portable GPU backend (`sub-animpack-wgpu`)** using precomputed matrix palettes for linear-blend skinning under `naga::valid::Capabilities::empty()`.
 - **C99 FFI (`libsub_animpack.so.0`)**, **`wasm-bindgen` bindings**, and **`sub-animpack` CLI**.
+
+## Contracts
+
+Local transforms contain the complete parent-relative pose, including any rest offsets. FK uses column vectors and parent × local composition. Joint kinds, axes and limits are metadata for the caller. The up-axis flag preserves the input basis.
+
+Log-map encoding checks decoded model-space joint positions and local angular error at every stored frame, including DCT blocks. We enforce the per-joint bound for both position contracts. Unrepresentable tolerances return an error. Fixed-width profiles trade accuracy for direct access. The header CRC32C covers bytes 0 through 59. Payload verification checks structure and decoding only.
+
+The parser limits metadata to 64 MiB, block entries to 1,048,576 and payloads to 1 GiB. Use `verify --input FILE` to decode every block. `unpack` emits all stored frames, including a looping clip's final frame, as little-endian translation XYZ and quaternion XYZW floats. Use `skin_batch_async` for browser readback. The synchronous wrapper is native-only.
 
 ## License
 

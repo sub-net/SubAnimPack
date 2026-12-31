@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::codec::{decode_seek_block, encode_seek_block};
 use crate::crc::crc32c;
 use crate::math::{vec3_lerp, Mat4};
-use crate::rig::{ClipInput, JointDef, JointKind, JointTransform, SkeletonDef};
+use crate::rig::{ClipEventInput, ClipInput, JointDef, JointKind, JointTransform, SkeletonDef};
 use crate::{AnimError, CodecProfile, EncodeOptions, ErrorContract};
 
 pub const SAP1_MAGIC: [u8; 4] = *b"SAP1";
@@ -18,6 +18,10 @@ pub const MAX_CLIPS: usize = 65_535;
 pub const MAX_FRAMES_PER_CLIP: u32 = 1_048_576;
 pub const MAX_EVENTS: usize = 1_048_576;
 pub const MAX_PAYLOAD_BYTES: u64 = 1_073_741_824;
+
+// Limit owned metadata independently of the borrowed payload.
+const MAX_METADATA: usize = 64 << 20;
+const MAX_BLOCKS: usize = 1 << 20;
 
 pub const FLAG_COORD_Z_UP: u8 = 1 << 0;
 pub const FLAG_HAS_ROBOT_LIMITS: u8 = 1 << 1;
@@ -69,6 +73,7 @@ pub struct AnimPackView<'a> {
     pub header: SapHeader,
     pub skeleton: SkeletonDef,
     pub clips: Vec<ClipEntry>,
+    pub events: Vec<ClipEventInput>,
     blocks: Vec<Vec<SeekBlockEntry>>,
     payload: &'a [u8],
 }
@@ -138,11 +143,12 @@ pub fn encode_pack(
     let jn = skel.joints.len();
 
     let (contract_mode, pos_tol_m) = match opts.contract {
-        ErrorContract::WorstCasePerJoint { pos_tol_m } => (0u8, pos_tol_m.max(0.0)),
-        ErrorContract::MeanPerClip { pos_tol_m } => (1u8, pos_tol_m.max(0.0)),
+        ErrorContract::WorstCasePerJoint { pos_tol_m } => (0u8, pos_tol_m),
+        ErrorContract::MeanPerClip { pos_tol_m } => (1u8, pos_tol_m),
         ErrorContract::FastSmallest3 { .. } => (2u8, 0.0),
     };
 
+    validate_tolerances(pos_tol_m, opts.rot_tol_rad, contract_mode, opts.profile)?;
     let mut flags = 0u8;
     if skel.z_up {
         flags |= FLAG_COORD_Z_UP;
@@ -153,10 +159,41 @@ pub fn encode_pack(
     if opts.transform_ortho {
         flags |= FLAG_TRANSFORM_ORTHO;
     }
-    let total_events: usize = clips.iter().map(|c| c.events.len()).sum();
-    if total_events > MAX_EVENTS {
-        return Err(AnimError::AllocationLimit);
+    let mut total_events = 0;
+    let mut metadata = SAP1_HEADER_BYTES + jn * 44 + 24;
+    let mut total_blocks = 0;
+    for clip in clips {
+        let n = clip.frames.len() / jn;
+        if n > MAX_FRAMES_PER_CLIP as usize || clip.events.len() > MAX_EVENTS - total_events {
+            return Err(AnimError::AllocationLimit);
+        }
+        total_events += clip.events.len();
+        let count = n.div_ceil(k as usize);
+        total_blocks += count;
+        metadata = metadata
+            .checked_add(clip.name.len())
+            .ok_or(AnimError::AllocationLimit)?;
+        if metadata > MAX_METADATA || total_blocks > MAX_BLOCKS {
+            return Err(AnimError::AllocationLimit);
+        }
+        metadata += 44 + 16 * count;
+        for ev in clip.events {
+            if ev.frame_idx as usize >= n
+                || !ev.time_s.is_finite()
+                || ev.name.len() > u16::MAX as usize
+            {
+                return Err(AnimError::InvalidParameter("invalid event"));
+            }
+            metadata += 16 + ev.name.len();
+            if metadata > MAX_METADATA {
+                return Err(AnimError::AllocationLimit);
+            }
+        }
+        if metadata > MAX_METADATA {
+            return Err(AnimError::AllocationLimit);
+        }
     }
+
     if total_events > 0 {
         flags |= FLAG_HAS_EVENTS;
     }
@@ -190,16 +227,17 @@ pub fn encode_pack(
     let mut ev_cursor = 0u32;
 
     for clip in clips {
-        if !clip.fps.is_finite() || clip.fps <= 0.0 {
+        if clip.phase_markers.iter().any(|m| !m.is_finite())
+            || !clip.fps.is_finite()
+            || clip.fps <= 0.0
+        {
             return Err(AnimError::InvalidParameter("clip fps must be > 0"));
         }
         if clip.frames.is_empty() || !clip.frames.len().is_multiple_of(jn) {
             return Err(AnimError::InvalidParameter("clip frame buffer mismatch"));
         }
         let frame_count = clip.frames.len() / jn;
-        if frame_count as u32 > MAX_FRAMES_PER_CLIP {
-            return Err(AnimError::AllocationLimit);
-        }
+
         let name_bytes = clip.name.as_bytes();
         if name_bytes.len() > u16::MAX as usize {
             return Err(AnimError::InvalidParameter("clip name exceeds u16 length"));
@@ -216,6 +254,7 @@ pub fn encode_pack(
                 t1 - t0,
                 opts.profile,
                 opts.contract,
+                opts.rot_tol_rad,
                 opts.transform_ortho,
             )
         };
@@ -318,7 +357,7 @@ pub fn encode_pack(
     out[10..12].copy_from_slice(&(clips.len() as u16).to_le_bytes());
     out[12..16].copy_from_slice(&k.to_le_bytes());
     out[16..20].copy_from_slice(&pos_tol_m.to_le_bytes());
-    out[20..24].copy_from_slice(&opts.rot_tol_rad.max(0.0).to_le_bytes());
+    out[20..24].copy_from_slice(&opts.rot_tol_rad.to_le_bytes());
     out[24..28].copy_from_slice(&skel_offset.to_le_bytes());
     out[28..32].copy_from_slice(&clip_dir_offset.to_le_bytes());
     out[32..36].copy_from_slice(&event_offset.to_le_bytes());
@@ -330,6 +369,25 @@ pub fn encode_pack(
     out[60..64].copy_from_slice(&hcrc.to_le_bytes());
 
     Ok(out)
+}
+
+fn validate_tolerances(
+    pos: f32,
+    rot: f32,
+    mode: u8,
+    profile: CodecProfile,
+) -> Result<(), AnimError> {
+    if !pos.is_finite()
+        || pos < 0.0
+        || !rot.is_finite()
+        || rot <= 0.0
+        || (profile == CodecProfile::LogMapRans && (mode == 2 || pos == 0.0))
+    {
+        return Err(AnimError::InvalidParameter(
+            "invalid position or rotation tolerance",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate and open an `SAP1` byte buffer for O(1) random-time seek evaluation.
@@ -366,6 +424,7 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
     let payload_offset = read_u64(bytes, 36);
     let payload_len = read_u64(bytes, 44);
     let event_count = read_u32(bytes, 52);
+    validate_tolerances(pos_tol_m, rot_tol_rad, contract_mode, codec_profile)?;
     let reserved = read_u32(bytes, 56);
 
     if reserved != 0 {
@@ -398,7 +457,10 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         .checked_add(payload_len)
         .ok_or(AnimError::AllocationLimit)?;
     let payload_end_usize = usize::try_from(payload_end).map_err(|_| AnimError::AllocationLimit)?;
-    if payload_end_usize > bytes.len() {
+    if payload_off_usize > MAX_METADATA {
+        return Err(AnimError::AllocationLimit);
+    }
+    if payload_end_usize != bytes.len() {
         return Err(AnimError::TruncatedInput);
     }
 
@@ -408,7 +470,19 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
     let skel_end = (skel_offset as usize)
         .checked_add(joint_count as usize * entry_size)
         .ok_or(AnimError::TruncatedInput)?;
-    if skel_end > bytes.len() {
+    let dir_limit = if event_count == 0 {
+        payload_off_usize
+    } else {
+        event_offset as usize
+    };
+    if (event_count != 0) != (flags & FLAG_HAS_EVENTS != 0)
+        || (event_count == 0) != (event_offset == 0)
+        || dir_limit > payload_off_usize
+        || (skel_offset as usize) < SAP1_HEADER_BYTES
+        || skel_end > clip_dir_offset as usize
+        || clip_dir_offset as usize > dir_limit
+        || dir_limit - (clip_dir_offset as usize) < 44 * clip_count as usize
+    {
         return Err(AnimError::TruncatedInput);
     }
     let mut joints = Vec::with_capacity(joint_count as usize);
@@ -456,9 +530,11 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
     let mut pos = usize::try_from(clip_dir_offset).map_err(|_| AnimError::AllocationLimit)?;
     let mut clips = Vec::with_capacity(clip_count as usize);
     let mut blocks = Vec::with_capacity(clip_count as usize);
+    let mut event_cursor = 0;
+    let mut total_blocks = 0;
     for _ in 0..clip_count as usize {
         let header_end = pos.checked_add(44).ok_or(AnimError::TruncatedInput)?;
-        if header_end > bytes.len() {
+        if header_end > dir_limit {
             return Err(AnimError::TruncatedInput);
         }
         let name_len = read_u16(bytes, pos) as usize;
@@ -476,43 +552,32 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         let ev_cnt = read_u32(bytes, pos + 40);
         pos = header_end;
         let name_end = pos.checked_add(name_len).ok_or(AnimError::TruncatedInput)?;
-        if name_end > bytes.len() {
+        if name_end > dir_limit {
             return Err(AnimError::TruncatedInput);
         }
         let name = core::str::from_utf8(&bytes[pos..name_end])
             .map_err(|_| AnimError::CorruptStream("invalid UTF-8 clip name"))?
             .into();
         pos = name_end;
-        if frame_count == 0 || frame_count > MAX_FRAMES_PER_CLIP || block_count == 0 {
+        if !fps.is_finite()
+            || fps <= 0.0
+            || phase_markers.iter().any(|v| !v.is_finite())
+            || event_start != event_cursor
+            || ev_cnt > event_count - event_cursor
+            || cflags & !3 != 0
+        {
+            return Err(AnimError::CorruptStream("invalid clip metadata"));
+        }
+        event_cursor += ev_cnt;
+        if frame_count == 0
+            || frame_count > MAX_FRAMES_PER_CLIP
+            || block_count != frame_count.div_ceil(seek_block_frames)
+        {
             return Err(AnimError::CorruptStream("invalid clip frame/block count"));
         }
-        let bdir_off = usize::try_from(block_dir_offset).map_err(|_| AnimError::AllocationLimit)?;
-        let bdir_bytes = (block_count as usize)
-            .checked_mul(16)
-            .ok_or(AnimError::AllocationLimit)?;
-        let bdir_end = bdir_off
-            .checked_add(bdir_bytes)
-            .ok_or(AnimError::TruncatedInput)?;
-        if bdir_end > bytes.len() {
-            return Err(AnimError::TruncatedInput);
-        }
-        let mut blist = Vec::with_capacity(block_count as usize);
-        for bi in 0..block_count as usize {
-            let bo = bdir_off + bi * 16;
-            let block_offset = read_u64(bytes, bo);
-            let block_len = read_u32(bytes, bo + 8);
-            let keyframe_flags = read_u32(bytes, bo + 12);
-            let bend = block_offset
-                .checked_add(u64::from(block_len))
-                .ok_or(AnimError::AllocationLimit)?;
-            if bend > payload_len {
-                return Err(AnimError::TruncatedInput);
-            }
-            blist.push(SeekBlockEntry {
-                block_offset,
-                block_len,
-                keyframe_flags,
-            });
+        total_blocks += block_count as usize;
+        if total_blocks > MAX_BLOCKS {
+            return Err(AnimError::AllocationLimit);
         }
         clips.push(ClipEntry {
             name,
@@ -526,7 +591,83 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
             event_start,
             event_count: ev_cnt,
         });
+    }
+    if event_cursor != event_count {
+        return Err(AnimError::CorruptStream("invalid event count"));
+    }
+    let mut payload_cursor = 0;
+    for clip in &clips {
+        let ClipEntry {
+            block_dir_offset,
+            block_count,
+            ..
+        } = *clip;
+        let bdir_off = usize::try_from(block_dir_offset).map_err(|_| AnimError::AllocationLimit)?;
+        let bdir_bytes = (block_count as usize)
+            .checked_mul(16)
+            .ok_or(AnimError::AllocationLimit)?;
+        let bdir_end = bdir_off
+            .checked_add(bdir_bytes)
+            .ok_or(AnimError::TruncatedInput)?;
+        if bdir_off < pos || bdir_end > dir_limit {
+            return Err(AnimError::TruncatedInput);
+        }
+        let mut blist = Vec::with_capacity(block_count as usize);
+        for bi in 0..block_count as usize {
+            let bo = bdir_off + bi * 16;
+            let block_offset = read_u64(bytes, bo);
+            let block_len = read_u32(bytes, bo + 8);
+            let keyframe_flags = read_u32(bytes, bo + 12);
+            let bend = block_offset
+                .checked_add(u64::from(block_len))
+                .ok_or(AnimError::AllocationLimit)?;
+            if block_len == 0 || block_offset < payload_cursor || bend > payload_len {
+                return Err(AnimError::TruncatedInput);
+            }
+            payload_cursor = bend;
+            blist.push(SeekBlockEntry {
+                block_offset,
+                block_len,
+                keyframe_flags,
+            });
+        }
+        pos = bdir_end;
         blocks.push(blist);
+    }
+    let mut events = Vec::new();
+    pos = dir_limit;
+    if payload_off_usize - pos < event_count as usize * 16 {
+        return Err(AnimError::TruncatedInput);
+    }
+    events
+        .try_reserve_exact(event_count as usize)
+        .map_err(|_| AnimError::AllocationLimit)?;
+    for (ci, clip) in clips.iter().enumerate() {
+        for _ in 0..clip.event_count {
+            if pos + 16 > payload_off_usize {
+                return Err(AnimError::TruncatedInput);
+            }
+            let end = pos + 16 + read_u16(bytes, pos + 2) as usize;
+            let frame_idx = read_u32(bytes, pos + 4);
+            let time_s = read_f32(bytes, pos + 8);
+            if end > payload_off_usize
+                || read_u16(bytes, pos) as usize != ci
+                || frame_idx >= clip.frame_count
+                || !time_s.is_finite()
+            {
+                return Err(AnimError::CorruptStream("invalid event"));
+            }
+            let name = core::str::from_utf8(&bytes[pos + 16..end])
+                .map_err(|_| AnimError::CorruptStream("invalid event label"))?
+                .into();
+            events.push(ClipEventInput {
+                frame_idx,
+                time_s,
+                tag_hash: read_u32(bytes, pos + 12),
+                name,
+            });
+            pos = end;
+        }
     }
 
     Ok(AnimPackView {
@@ -549,8 +690,42 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         skeleton,
         clips,
         blocks,
+        events,
         payload: &bytes[payload_off_usize..payload_end_usize],
     })
+}
+
+impl AnimPackView<'_> {
+    /// Decode stored frames in order without applying playback looping.
+    pub fn decode_block(
+        &self,
+        clip_idx: usize,
+        block_idx: usize,
+    ) -> Result<Vec<JointTransform>, AnimError> {
+        let clip = self.clips.get(clip_idx).ok_or(AnimError::ClipOutOfRange)?;
+        let be = self
+            .blocks
+            .get(clip_idx)
+            .and_then(|b| b.get(block_idx))
+            .ok_or(AnimError::CorruptStream("missing block"))?;
+        let k = self.header.seek_block_frames as usize;
+        let n = (clip.frame_count as usize)
+            .saturating_sub(block_idx * k)
+            .min(k);
+        let offset = be.block_offset as usize;
+        let bytes = &self.payload[offset..offset + be.block_len as usize];
+        if self.header.codec_profile == CodecProfile::LogMapRans
+            && bytes.first() != Some(&u8::from(self.header.flags & FLAG_TRANSFORM_ORTHO != 0))
+        {
+            return Err(AnimError::CorruptStream("block mode differs from header"));
+        }
+        decode_seek_block(
+            bytes,
+            self.skeleton.joints.len(),
+            n,
+            self.header.codec_profile,
+        )
+    }
 }
 
 /// Decode a pose at `time_s` in `O(1)` seek-block time into `out_local`.
@@ -570,14 +745,12 @@ pub fn sample_pose(
             "out_local smaller than skeleton",
         ));
     }
-    let dur = if clip.frame_count <= 1 {
-        0.0
-    } else {
-        (clip.frame_count - 1) as f32 / clip.fps
-    };
-    let t_clamped = if dur <= 0.0 {
-        0.0
-    } else if clip.looping {
+    if !time_s.is_finite() || !clip.fps.is_finite() || clip.fps <= 0.0 || clip.frame_count == 0 {
+        return Err(AnimError::InvalidParameter("invalid sample time or clip"));
+    }
+    let last = (clip.frame_count - 1) as f32;
+    let dur = last / clip.fps;
+    let time = if clip.looping && dur.is_finite() && dur > 0.0 {
         let r = time_s % dur;
         if r < 0.0 {
             r + dur
@@ -585,26 +758,27 @@ pub fn sample_pose(
             r
         }
     } else {
-        time_s.clamp(0.0, dur)
+        time_s
     };
-    let fpos = (t_clamped * clip.fps).clamp(0.0, (clip.frame_count - 1) as f32);
+    let mut fpos = (time * clip.fps).clamp(0.0, last);
+    // Exact frame timestamps can lose one ulp in the divide/multiply round trip.
+    let nearest = libm::roundf(fpos);
+    if nearest / clip.fps == time {
+        fpos = nearest;
+    }
     let f0 = libm::floorf(fpos) as usize;
     let f1 = (f0 + 1).min(clip.frame_count as usize - 1);
     let frac = (fpos - f0 as f32).clamp(0.0, 1.0);
 
     let k = pack.header.seek_block_frames as usize;
+    if !(8..=256).contains(&k) {
+        return Err(AnimError::CorruptStream("invalid block size"));
+    }
     let b0 = f0 / k;
     let b1 = f1 / k;
 
-    let decode_blk = |b_idx: usize| -> Result<(usize, Vec<JointTransform>), AnimError> {
-        let be = pack.blocks[clip_idx as usize][b_idx];
-        let start = b_idx * k;
-        let end = (start + k).min(clip.frame_count as usize);
-        let slice = &pack.payload
-            [be.block_offset as usize..(be.block_offset as usize + be.block_len as usize)];
-        let frames = decode_seek_block(slice, jn, end - start, pack.header.codec_profile)?;
-        Ok((start, frames))
-    };
+    let decode_blk =
+        |idx| -> Result<_, AnimError> { Ok((idx * k, pack.decode_block(clip_idx as usize, idx)?)) };
 
     let (start0, frames0) = decode_blk(b0)?;
     let local0 = &frames0[(f0 - start0) * jn..(f0 - start0 + 1) * jn];
@@ -630,6 +804,9 @@ pub fn sample_pose(
             };
         }
     }
+    if out_local[..jn].iter().any(|jt| !jt.valid()) {
+        return Err(AnimError::CorruptStream("invalid interpolated pose"));
+    }
     Ok(())
 }
 
@@ -653,7 +830,11 @@ pub fn sample_pose_batch(
     out_soa: &mut PoseBatchSoA,
 ) -> Result<(), AnimError> {
     let jn = pack.skeleton.joints.len();
-    let total = reqs.len() * jn;
+    let total = reqs
+        .len()
+        .checked_mul(jn)
+        .filter(|&n| n <= (1 << 23))
+        .ok_or(AnimError::AllocationLimit)?;
     out_soa.count = reqs.len();
     out_soa.joint_count = jn;
     out_soa.tx.resize(total, 0.0);

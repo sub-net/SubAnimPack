@@ -1,4 +1,4 @@
-// Portable baseline WGSL: hierarchical FK accumulation + 4-influence linear-blend skinning.
+// Portable baseline WGSL: precomputed palettes, 4-influence linear-blend skinning.
 // Validated under naga::valid::Capabilities::empty() (f32 only, <= 5 storage buffers).
 
 struct SkinParams {
@@ -35,6 +35,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v_idx = gid.x - inst * v_count;
     let base_j = inst * j_count;
     let v = verts_in[v_idx];
+
+    if (any(v.joints >= vec4<u32>(j_count))) {
+        verts_out[gid.x] = VertexOut(vec4<f32>(0.0), vec4<f32>(0.0));
+        return;
+    }
 
     var acc_p = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     var acc_n = vec3<f32>(0.0, 0.0, 0.0);

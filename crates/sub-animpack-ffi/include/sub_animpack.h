@@ -37,6 +37,16 @@ typedef struct SubAnimJointPose {
     float rotation_xyzw[4];
 } SubAnimJointPose;
 
+/* The version is static. Error text and code belong to the calling thread.
+ * Copy the read-only text before the next encode, open, sample or thread exit.
+ * Each non-null array must fit PTRDIFF_MAX bytes in one live allocation,
+ * with natural alignment. Outputs are exclusive, disjoint from all inputs
+ * and handles, may be uninitialized and are written only on success.
+ * Encode transfers ownership. Return the unchanged buffer once with free.
+ * Open copies the bytes. Close each successful handle exactly once after
+ * all uses. Null handles may be closed. Profiles 0/1/2 select log/48/32.
+ * Sample lengths count joints. Supply one pose or 16 column-major floats
+ * per joint. Times are finite seconds, translations are in metres. */
 const char *sub_animpack_version(void);
 int32_t sub_animpack_error_code(void);
 const char *sub_animpack_error(void);

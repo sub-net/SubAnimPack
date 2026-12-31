@@ -67,7 +67,11 @@ impl SkeletonDef {
             if j.parent != NO_PARENT && (j.parent as usize) >= i {
                 return Err(AnimError::CyclicSkeleton);
             }
-            if !j.descendant_reach_m.is_finite() || j.descendant_reach_m < 0.0 {
+            if !j.lower_limit.is_finite()
+                || !j.upper_limit.is_finite()
+                || !j.descendant_reach_m.is_finite()
+                || j.descendant_reach_m < 0.0
+            {
                 return Err(AnimError::InvalidParameter("invalid descendant_reach_m"));
             }
             for v in j.rest_pos_m.into_iter().chain(j.rest_rot_xyzw) {
@@ -97,6 +101,9 @@ impl SkeletonDef {
             out_model[i] = if p == NO_PARENT {
                 m_local
             } else {
+                if p as usize >= i {
+                    return Err(AnimError::CyclicSkeleton);
+                }
                 out_model[p as usize].mul_mat(m_local)
             };
         }
@@ -118,6 +125,13 @@ impl SkeletonDef {
 pub struct JointTransform {
     pub translation: [f32; 3],
     pub rotation: Quat,
+}
+
+impl JointTransform {
+    pub(crate) fn valid(&self) -> bool {
+        let norm = self.rotation.dot(self.rotation);
+        norm.is_finite() && norm > 1e-16 && self.translation.iter().all(|x| x.is_finite())
+    }
 }
 
 impl Default for JointTransform {

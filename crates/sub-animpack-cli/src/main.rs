@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -114,29 +115,49 @@ fn cmd_unpack(args: &[String]) {
         }
         i += 1;
     }
-    let bytes = fs::read(input.unwrap_or_else(|| usage())).unwrap();
-    let pack = open_pack(&bytes).unwrap();
-    let jn = pack.skeleton.joints.len();
-    let mut raw = Vec::new();
-    let mut pose = vec![JointTransform::default(); jn];
+    let bytes = checked(fs::read(input.unwrap_or_else(|| usage())));
+    let pack = checked(open_pack(&bytes));
+    let output = output.unwrap_or_else(|| usage());
+    checked(verify(&pack));
+    let mut raw = BufWriter::new(checked(fs::File::create(output)));
+    let count = checked(unpack(&pack, &mut raw));
+    checked(raw.flush());
+    println!("unpack: wrote {count} raw bytes");
+}
+
+fn checked<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1)
+    })
+}
+
+fn verify(pack: &AnimPackView<'_>) -> Result<(), AnimError> {
     for (ci, clip) in pack.clips.iter().enumerate() {
-        for f in 0..clip.frame_count {
-            let t = f as f32 / clip.fps;
-            sample_pose(&pack, ci as u32, t, &mut pose).unwrap();
-            for jt in &pose {
-                for v in jt.translation {
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-                for v in [jt.rotation.x, jt.rotation.y, jt.rotation.z, jt.rotation.w] {
-                    raw.extend_from_slice(&v.to_le_bytes());
+        for bi in 0..clip.block_count {
+            pack.decode_block(ci, bi as usize)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack(pack: &AnimPackView<'_>, raw: &mut impl Write) -> std::io::Result<u64> {
+    let mut count = 0;
+    for (ci, clip) in pack.clips.iter().enumerate() {
+        for bi in 0..clip.block_count {
+            let block = pack
+                .decode_block(ci, bi as usize)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            for jt in block {
+                let q = jt.rotation;
+                for v in jt.translation.into_iter().chain([q.x, q.y, q.z, q.w]) {
+                    raw.write_all(&v.to_le_bytes())?;
+                    count += 4;
                 }
             }
         }
     }
-    if let Some(p) = output {
-        fs::write(p, &raw).unwrap();
-    }
-    println!("unpack: wrote {} raw bytes", raw.len());
+    Ok(count)
 }
 
 fn cmd_eval(args: &[String]) {
@@ -158,10 +179,10 @@ fn cmd_eval(args: &[String]) {
         }
         i += 1;
     }
-    let bytes = fs::read(input.unwrap_or_else(|| usage())).unwrap();
-    let pack = open_pack(&bytes).unwrap();
+    let bytes = checked(fs::read(input.unwrap_or_else(|| usage())));
+    let pack = checked(open_pack(&bytes));
     let mut pose = vec![JointTransform::default(); pack.skeleton.joints.len()];
-    sample_pose(&pack, clip_idx, time_s, &mut pose).unwrap();
+    checked(sample_pose(&pack, clip_idx, time_s, &mut pose));
     if json {
         println!(
             "{{\"clip\":{clip_idx},\"time_s\":{time_s:.4},\"joints\":{},\"root_t\":[{:.5},{:.5},{:.5}]}}",
@@ -194,16 +215,13 @@ fn cmd_info_verify(args: &[String], verify_only: bool) {
         }
         i += 1;
     }
-    let bytes = fs::read(input.unwrap_or_else(|| usage())).unwrap();
+    let bytes = checked(fs::read(input.unwrap_or_else(|| usage())));
     let pack = open_pack(&bytes).unwrap_or_else(|e| {
         eprintln!("error: invalid SAP1: {e}");
         process::exit(1);
     });
     if verify_only {
-        let mut pose = vec![JointTransform::default(); pack.skeleton.joints.len()];
-        for ci in 0..pack.clips.len() {
-            sample_pose(&pack, ci as u32, 0.0, &mut pose).unwrap();
-        }
+        checked(verify(&pack));
         println!(
             "verify: OK (joints={}, clips={})",
             pack.header.joint_count, pack.header.clip_count
@@ -319,4 +337,27 @@ fn main() {
             usage();
         }
     }
+}
+
+#[test]
+fn looping_export_and_verify_visit_the_final_block() {
+    let rig = synthetic_rig(1, false);
+    let mut frames = [JointTransform::default(); 33];
+    frames[32].translation[0] = 7.;
+    let clip = ClipInput {
+        name: "x",
+        looping: true,
+        frames: &frames,
+        fps: 30.,
+        root_motion: false,
+        events: &[],
+        phase_markers: [0.; 3],
+    };
+    let mut blob = encode_pack(&rig, &[clip], &Default::default()).unwrap();
+    let pack = open_pack(&blob).unwrap();
+    let mut raw = Vec::new();
+    assert_eq!(unpack(&pack, &mut raw).unwrap(), 33 * 28);
+    assert_eq!(&raw[32 * 28..32 * 28 + 4], &7f32.to_le_bytes());
+    *blob.last_mut().unwrap() ^= 128;
+    assert!(verify(&open_pack(&blob).unwrap()).is_err());
 }

@@ -1,4 +1,4 @@
-//! Portable baseline `wgpu` WGSL pose evaluation and linear-blend skinning backend.
+//! Portable baseline `wgpu` WGSL palette-based linear-blend skinning backend.
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +58,48 @@ struct SkinParams {
 pub struct GpuSkinner {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+}
+
+fn dimensions(
+    limits: &wgpu::Limits,
+    palettes: usize,
+    joints: u32,
+    instances: u32,
+    vertices: usize,
+) -> Result<(u32, u64), WgpuError> {
+    let invalid = WgpuError::InvalidInput("invalid skinning dimensions or device limits");
+    if joints == 0
+        || instances == 0
+        || vertices == 0
+        || joints.checked_mul(instances).map(|p| p as usize) != Some(palettes)
+    {
+        return Err(invalid);
+    }
+    let count = u32::try_from(vertices)
+        .ok()
+        .and_then(|v| v.checked_mul(instances))
+        .ok_or_else(|| invalid.clone())?;
+    let groups = count.div_ceil(64);
+    let bytes = u64::from(count) * size_of::<SkinVertexOut>() as u64;
+    let limit = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size.into())
+        .min(isize::MAX as u64);
+    if groups > limits.max_compute_workgroups_per_dimension
+        || bytes > limit
+        || palettes as u64 * 64 > limit
+        || vertices as u64 * size_of::<SkinVertexIn>() as u64 > limit
+    {
+        return Err(invalid);
+    }
+    Ok((groups, bytes))
+}
+fn validate_vertices(verts: &[SkinVertexIn], joints: u32) -> Result<(), WgpuError> {
+    if verts.iter().any(|v| v.joints.iter().any(|&j| j >= joints)) {
+        return Err(WgpuError::InvalidInput("joint outside instance palette"));
+    }
+    Ok(())
 }
 
 impl GpuSkinner {
@@ -83,7 +125,23 @@ impl GpuSkinner {
             )
             .await
             .map_err(|e| WgpuError::DeviceRequest(e.to_string()))?;
-        Ok(Self { device, queue })
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pose_eval_lbs"),
+            source: wgpu::ShaderSource::Wgsl(POSE_EVAL_LBS_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("skin-pipe"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +149,7 @@ impl GpuSkinner {
         pollster::block_on(Self::new_async())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn skin_batch(
         &self,
         palettes: &[Mat4],
@@ -98,33 +157,25 @@ impl GpuSkinner {
         instance_count: u32,
         verts: &[SkinVertexIn],
     ) -> Result<Vec<SkinVertexOut>, WgpuError> {
-        let expected_p = (joint_count as usize)
-            .checked_mul(instance_count as usize)
-            .ok_or(WgpuError::InvalidInput("palette overflow"))?;
-        if joint_count == 0
-            || instance_count == 0
-            || verts.is_empty()
-            || palettes.len() != expected_p
-        {
-            return Err(WgpuError::InvalidInput(
-                "invalid skinning buffer dimensions",
-            ));
-        }
-        let flat_mats: Vec<[f32; 16]> = palettes
-            .iter()
-            .map(|m| {
-                let mut o = [0.0f32; 16];
-                for c in 0..4 {
-                    for r in 0..4 {
-                        o[c * 4 + r] = m.cols[c][r];
-                    }
-                }
-                o
-            })
-            .collect();
-        let out_count = verts.len() * instance_count as usize;
-        let out_bytes = (out_count * std::mem::size_of::<SkinVertexOut>()) as u64;
+        pollster::block_on(self.skin_batch_async(palettes, joint_count, instance_count, verts))
+    }
 
+    pub async fn skin_batch_async(
+        &self,
+        palettes: &[Mat4],
+        joint_count: u32,
+        instance_count: u32,
+        verts: &[SkinVertexIn],
+    ) -> Result<Vec<SkinVertexOut>, WgpuError> {
+        let (groups, out_bytes) = dimensions(
+            &self.device.limits(),
+            palettes.len(),
+            joint_count,
+            instance_count,
+            verts.len(),
+        )?;
+        validate_vertices(verts, joint_count)?;
+        let flat_mats: Vec<_> = palettes.iter().map(|m| m.cols).collect();
         let params = SkinParams {
             counts: [verts.len() as u32, joint_count, instance_count, 0],
         };
@@ -161,62 +212,9 @@ impl GpuSkinner {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pose_eval_lbs"),
-                source: wgpu::ShaderSource::Wgsl(POSE_EVAL_LBS_WGSL.into()),
-            });
-        let bgl = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("skin-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin-bg"),
-            layout: &bgl,
+            layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -236,23 +234,6 @@ impl GpuSkinner {
                 },
             ],
         });
-        let pl = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("skin-pl"),
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
-            });
-        let pipe = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("skin-pipe"),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -263,21 +244,44 @@ impl GpuSkinner {
                 label: Some("skin-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipe);
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((out_count as u32).div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         enc.copy_buffer_to_buffer(&obuf, 0, &sbuf, 0, out_bytes);
         self.queue.submit(Some(enc.finish()));
         let slice = sbuf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
+        use std::{
+            sync::{Arc, Mutex},
+            task::{Poll, Waker},
+        };
+        // WebGPU delivers map callbacks via the event loop. Register the
+        // waiter under the same lock as completion to avoid lost wakeups.
+        let state = Arc::new(Mutex::new((None, None::<Waker>)));
+        let callback = state.clone();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+            let wake = {
+                let mut guard = callback.lock().unwrap();
+                guard.0 = Some(res);
+                guard.1.take()
+            };
+            if let Some(w) = wake {
+                w.wake();
+            }
         });
+        #[cfg(not(target_arch = "wasm32"))]
         self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|_| WgpuError::ReadbackFailed("channel dropped"))?
-            .map_err(|_| WgpuError::ReadbackFailed("map_async failed"))?;
+        std::future::poll_fn(|cx| {
+            let mut guard = state.lock().unwrap();
+            if let Some(res) = guard.0.take() {
+                Poll::Ready(res)
+            } else {
+                guard.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+        .map_err(|_| WgpuError::ReadbackFailed("map_async failed"))?;
         let data = slice.get_mapped_range();
         let out = bytemuck::cast_slice(&data).to_vec();
         drop(data);
@@ -289,6 +293,24 @@ impl GpuSkinner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_product_overflow_dispatch_and_binding_excess() {
+        let mut limits = wgpu::Limits::default();
+        assert!(dimensions(&limits, 2, 1, 2, u32::MAX as usize).is_err());
+        assert!(dimensions(&limits, 0, u32::MAX, 2, 1).is_err());
+        limits.max_compute_workgroups_per_dimension = 1;
+        assert_eq!(dimensions(&limits, 2, 1, 2, 32).unwrap(), (1, 2048));
+        assert!(dimensions(&limits, 2, 1, 2, 33).is_err());
+        limits.max_storage_buffer_binding_size = 1024;
+        assert!(dimensions(&limits, 2, 1, 2, 32).is_err());
+    }
+    #[test]
+    fn rejects_neighboring_instance_indices_even_for_zero_weights() {
+        let mut v = SkinVertexIn::zeroed();
+        v.joints[3] = 3;
+        assert!(validate_vertices(&[v], 3).is_err());
+    }
 
     #[test]
     fn all_wgsl_shaders_validate_under_empty_capabilities() {
