@@ -1,0 +1,23 @@
+[package]
+name = "sub-animpack-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubAnimPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["animation", "skeletal", "robotics", "wasm", "webassembly"]
+categories = ["science", "wasm", "algorithms"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-animpack-core/simd"]
+
+[dependencies]
+sub-animpack-core = { path = "../sub-animpack-core", default-features = false }
+wasm-bindgen = "0.2"

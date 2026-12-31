@@ -1,0 +1,24 @@
+[package]
+name = "sub-animpack-wgpu"
+description = "Portable baseline wgpu WGSL batch FK and linear-blend skinning backend for SubAnimPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["animation", "skinning", "wgpu", "wgsl"]
+categories = ["algorithms", "graphics"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-animpack-core = { version = "0.1.0", path = "../sub-animpack-core", default-features = false }
+wgpu = "24"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-animpack-core = { version = "0.1.0", path = "../sub-animpack-core", features = ["std"] }

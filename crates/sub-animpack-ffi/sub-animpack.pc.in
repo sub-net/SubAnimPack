@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-animpack
+Description: SubAnimPack C99 skeleton-agnostic animation and robotic trajectory codec library
+URL: https://git.exil.es/algo/SubAnimPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_animpack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

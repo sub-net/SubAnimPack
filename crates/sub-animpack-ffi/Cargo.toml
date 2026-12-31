@@ -1,0 +1,24 @@
+[package]
+name = "sub-animpack-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubAnimPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["animation", "skeletal", "robotics", "ffi"]
+categories = ["science", "algorithms", "api-bindings"]
+
+[lib]
+name = "sub_animpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+parallel = ["sub-animpack-core/parallel"]
+simd = ["sub-animpack-core/std", "sub-animpack-core/simd"]
+
+[dependencies]
+sub-animpack-core = { path = "../sub-animpack-core", features = ["std"] }

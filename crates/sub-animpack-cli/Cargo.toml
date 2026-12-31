@@ -1,0 +1,26 @@
+[package]
+name = "sub-animpack-cli"
+description = "Command-line packer, evaluator, verifier, and benchmark tool for SubAnimPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["animation", "skeletal", "robotics", "cli"]
+categories = ["command-line-utilities", "compression", "algorithms"]
+
+[[bin]]
+name = "sub-animpack"
+path = "src/main.rs"
+
+[features]
+default = ["simd", "parallel"]
+simd = ["sub-animpack-core/simd"]
+parallel = ["sub-animpack-core/parallel"]
+gpu = ["dep:sub-animpack-wgpu"]
+
+[dependencies]
+sub-animpack-core = { path = "../sub-animpack-core", features = ["std"] }
+sub-animpack-wgpu = { version = "0.1.0", path = "../sub-animpack-wgpu", optional = true }
