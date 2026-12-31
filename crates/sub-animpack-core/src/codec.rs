@@ -5,7 +5,7 @@ use crate::rig::{JointTransform, SkeletonDef};
 use crate::{AnimError, CodecProfile, ErrorContract, MAX_JOINTS};
 use alloc::{vec, vec::Vec};
 
-fn quantize(x: f32, step: f32) -> Result<i32, AnimError> {
+pub(crate) fn quantize(x: f32, step: f32) -> Result<i32, AnimError> {
     let q = libm::roundf(x / step);
     // i32::MAX rounds up to 2^31 in f32.
     if !(-2147483648.0..2147483648.0).contains(&q) {
@@ -57,14 +57,6 @@ fn transform(matrix: &[f32], input: &[f32], tracks: usize, inverse: bool) -> Vec
         }
     }
     out
-}
-
-fn predict(i: usize, last: f32, older: f32) -> f32 {
-    match i {
-        0 => 0.,
-        1 => last,
-        _ => 2. * last - older,
-    }
 }
 
 fn pose(a: &[f32], b: &[f32], alpha: f32, out: &mut [JointTransform]) -> Result<(), AnimError> {
@@ -133,16 +125,19 @@ struct ErrorCheck<'a> {
     positions: [Vec<f32>; 3],
     actual: [Vec<f32>; 3],
     dist2: Vec<f32>,
-    scratch: Vec<Mat4>,
     pos_tol: f32,
     chord_limit: f64,
 }
 
 impl ErrorCheck<'_> {
-    fn error(&mut self, t: usize, local: &[JointTransform]) -> Result<f64, AnimError> {
-        self.skeleton.compute_fk(local, &mut self.scratch)?;
+    fn error_from_models(
+        &mut self,
+        t: usize,
+        local: &[JointTransform],
+        models: &[Mat4],
+    ) -> Result<f64, AnimError> {
         let base = t * local.len();
-        for (i, m) in self.scratch.iter().enumerate() {
+        for (i, m) in models.iter().enumerate() {
             for (axis, value) in self.actual.iter_mut().zip(m.translation()) {
                 axis[i] = value;
             }
@@ -240,14 +235,12 @@ pub fn encode_seek_block(
         let rs = (ps / jd.descendant_reach_m.max(0.05)).min(rot_tol_rad * 0.5);
         steps.extend_from_slice(&[ps, ps, ps, rs, rs, rs]);
     }
-    let mut scratch = vec![Mat4::IDENTITY; jn];
+    let mut models = vec![Mat4::IDENTITY; block_frames.len()];
+    fk_batch_ready(skel, block_frames, &mut models)?;
     let mut positions: [Vec<f32>; 3] = core::array::from_fn(|_| Vec::with_capacity(n * jn));
-    for frame in block_frames.chunks_exact(jn) {
-        skel.compute_fk(frame, &mut scratch)?;
-        for m in &scratch {
-            for (axis, v) in positions.iter_mut().zip(m.translation()) {
-                axis.push(v);
-            }
+    for m in &models {
+        for (axis, v) in positions.iter_mut().zip(m.translation()) {
+            axis.push(v);
         }
     }
     let mut check = ErrorCheck {
@@ -256,7 +249,6 @@ pub fn encode_seek_block(
         positions,
         actual: core::array::from_fn(|_| vec![0.; jn]),
         dist2: vec![0.; jn],
-        scratch,
         pos_tol,
         chord_limit: {
             let s = libm::sin(f64::from(rot_tol_rad.min(core::f32::consts::PI)) * 0.25);
@@ -273,22 +265,38 @@ pub fn encode_seek_block(
     } else {
         // Split only changed intervals. This is a proposal, never the acceptance test.
         let mut pending = vec![(0, n - 1)];
-        let mut local = vec![JointTransform::default(); jn];
         let row = |i: usize| &curves[i * tracks..(i + 1) * tracks];
+        let mut locals = vec![JointTransform::default(); n.saturating_sub(2) * jn];
+        let mut thin_models = vec![Mat4::IDENTITY; n.saturating_sub(2) * jn];
         while let Some((lo, hi)) = pending.pop() {
             let mut worst = 1.;
             let mut split = None;
-            for t in lo + 1..hi {
-                pose(
-                    row(lo),
-                    row(hi),
-                    (t - lo) as f32 / (hi - lo) as f32,
-                    &mut local,
+            let count = hi.saturating_sub(lo + 1);
+            if count > 0 {
+                for t in lo + 1..hi {
+                    pose(
+                        row(lo),
+                        row(hi),
+                        (t - lo) as f32 / (hi - lo) as f32,
+                        &mut locals[(t - lo - 1) * jn..(t - lo) * jn],
+                    )?;
+                }
+                fk_batch_ready(
+                    check.skeleton,
+                    &locals[..count * jn],
+                    &mut thin_models[..count * jn],
                 )?;
-                let error = check.error(t, &local)?;
-                if error > worst {
-                    worst = error;
-                    split = Some(t);
+                for t in lo + 1..hi {
+                    let start = (t - lo - 1) * jn;
+                    let error = check.error_from_models(
+                        t,
+                        &locals[start..start + jn],
+                        &thin_models[start..start + jn],
+                    )?;
+                    if error > worst {
+                        worst = error;
+                        split = Some(t);
+                    }
                 }
             }
             if let Some(t) = split {
@@ -311,7 +319,15 @@ pub fn encode_seek_block(
         for (tr, &step) in steps.iter().enumerate() {
             let (mut last, mut older) = (0., 0.);
             for (i, &t) in keys.iter().enumerate() {
-                let pred = if dct { 0. } else { predict(i, last, older) };
+                let pred = if dct {
+                    0.
+                } else {
+                    match i {
+                        0 => 0.,
+                        1 => last,
+                        _ => 2. * last - older,
+                    }
+                };
                 let q = quantize(curves[t * tracks + tr] - pred, step)?;
                 older = last;
                 last = pred + q as f32 * step;
@@ -323,10 +339,12 @@ pub fn encode_seek_block(
             values = transform(&matrix, &values, tracks, true);
         }
         let decoded = reconstruct(&values, &keys, jn, n)?;
+        let mut models = vec![Mat4::IDENTITY; decoded.len()];
+        fk_batch_ready(check.skeleton, &decoded, &mut models)?;
         let mut refine = false;
         let mut added = false;
         for (t, local) in decoded.chunks_exact(jn).enumerate() {
-            if check.error(t, local)? > 1. {
+            if check.error_from_models(t, local, &models[t * jn..(t + 1) * jn])? > 1. {
                 if kept[t] {
                     refine = true;
                 } else {
@@ -360,6 +378,24 @@ pub fn encode_seek_block(
     Err(AnimError::InvalidParameter(
         "unrepresentable error tolerance",
     ))
+}
+
+fn fk_batch_ready(
+    skel: &SkeletonDef,
+    local: &[JointTransform],
+    out: &mut [Mat4],
+) -> Result<(), AnimError> {
+    if local.iter().any(|jt| !jt.valid()) {
+        return Err(AnimError::InvalidParameter("invalid local transform"));
+    }
+    crate::simd::fk_batch(skel, local, out)?;
+    if out
+        .iter()
+        .any(|m| m.translation().iter().any(|v| !v.is_finite()))
+    {
+        return Err(AnimError::InvalidParameter("non-finite model position"));
+    }
+    Ok(())
 }
 
 pub(crate) fn stride(profile: CodecProfile) -> usize {
@@ -432,16 +468,9 @@ pub fn decode_seek_block(
         return Err(AnimError::CorruptStream("invalid quantization step"));
     }
     let residuals = decode_signed(&bytes[end..], tracks * keys.len())?;
+    let steps: Vec<f32> = steps.collect();
     let mut values = vec![0.; residuals.len()];
-    for (tr, (step, track)) in steps.zip(residuals.chunks_exact(keys.len())).enumerate() {
-        let (mut last, mut older) = (0., 0.);
-        for (i, &r) in track.iter().enumerate() {
-            let pred = if dct { 0. } else { predict(i, last, older) };
-            older = last;
-            last = pred + r as f32 * step;
-            values[i * tracks + tr] = last;
-        }
-    }
+    crate::simd::dequant_keys(&residuals, &steps, keys.len(), dct, &mut values);
     if dct {
         values = transform(&basis(n), &values, tracks, true);
     }

@@ -130,12 +130,13 @@ impl Quat {
         }
         let theta = libm::sqrtf(norm_sq);
         let half = 0.5 * theta;
-        let sinc_half = libm::sinf(half) / theta;
+        let (sin_half, cos_half) = libm::sincosf(half);
+        let sinc_half = sin_half / theta;
         Self {
             x: r[0] * sinc_half,
             y: r[1] * sinc_half,
             z: r[2] * sinc_half,
-            w: libm::cosf(half),
+            w: cos_half,
         }
         .normalize()
     }
@@ -160,7 +161,7 @@ impl Quat {
             .normalize();
         }
         let theta = libm::acosf(dot.clamp(-1.0, 1.0));
-        let sin_t = libm::sinf(theta);
+        let (sin_t, _) = libm::sincosf(theta);
         let wa = libm::sinf((1.0 - t) * theta) / sin_t;
         let wb = libm::sinf(t * theta) / sin_t;
         Self {

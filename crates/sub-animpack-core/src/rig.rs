@@ -107,7 +107,7 @@ impl SkeletonDef {
                 if p as usize >= i {
                     return Err(AnimError::CyclicSkeleton);
                 }
-                out_model[p as usize].mul_mat(m_local)
+                crate::simd::mul_mat(out_model[p as usize], m_local)
             };
             if out_model[i].translation().iter().any(|v| !v.is_finite()) {
                 return Err(AnimError::InvalidParameter("non-finite model position"));
