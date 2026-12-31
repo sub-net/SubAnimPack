@@ -1,6 +1,6 @@
 [package]
 name = "sub-animpack-wgpu"
-description = "Portable baseline wgpu WGSL batch FK and linear-blend skinning backend for SubAnimPack"
+description = "Portable baseline wgpu WGSL linear-blend skinning backend for SubAnimPack"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

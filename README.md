@@ -20,6 +20,16 @@ Log-map encoding checks decoded model-space joint positions and local angular er
 
 The parser limits metadata to 64 MiB, block entries to 1,048,576 and payloads to 1 GiB. Use `verify --input FILE` to decode every block. `unpack` emits all stored frames, including a looping clip's final frame, as little-endian translation XYZ and quaternion XYZW floats. Use `skin_batch_async` for browser readback. The synchronous wrapper is native-only.
 
+## Performance and verification
+
+Rust 1.89 or newer is required for the stable AVX-512 intrinsics. The CLI enables `std`, `simd` and parallel block encoding by default. The core's default build uses safe scalar Rust. With `simd`, x86-64 uses runtime detection under `std` and target features under `no_std`. NEON and WebAssembly SIMD128 are selected at compile time. Bare-metal x86-64 without SSE2 uses scalar code.
+
+Repeated log-map samples reuse the last decoded block. With `std`, clones share a synchronized cache. Without `std`, each view has a local cache. Fixed-width samples read only the requested frames. `SkeletonDef::compute_fk_batch` accepts frame-major complete poses.
+
+Run `sub-animpack bench --json` for sampling, encoding, full-block DCT decoding, rANS, FK and batch rates. The original sampling workload uses 2,000 sequential requests over a looping 120-frame, 19-joint clip at 30 Hz. The 128-joint case uses 1 mm position tolerance. Rates include cache misses as the requests cross blocks. The extended benchmark takes additional measurements, so compare individual rates across versions.
+
+The `simd_parity` tests require exact integer results, identical encoded bytes and exact reconstruction on the same host. The kernels preserve the scalar accumulation order and avoid fused operations.
+
 ## License
 
 Source-available under the **MIT + No Capture License (`MITNC-1.1`, `SPDX-License-Identifier: LicenseRef-MITNC-1.1`)**. See [`LICENSE`](LICENSE).

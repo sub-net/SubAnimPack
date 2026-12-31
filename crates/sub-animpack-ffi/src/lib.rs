@@ -18,7 +18,7 @@ pub const SUB_ANIMPACK_ERR_PANIC: i32 = -4;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 pub struct SubAnimPackHandle {
-    bytes: Vec<u8>,
+    pack: AnimPackView<'static>,
 }
 
 #[repr(C)]
@@ -187,13 +187,15 @@ pub unsafe extern "C" fn sub_animpack_open(bytes: *const u8, len: usize) -> *mut
         }
         // SAFETY: checked address and isize bounds, caller guarantees a single live readable allocation.
         let slice = unsafe { slice::from_raw_parts(bytes, len) };
-        if let Err(e) = open_pack(slice) {
-            set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string());
-            return ptr::null_mut();
+        match open_pack(slice) {
+            Ok(pack) => Box::into_raw(Box::new(SubAnimPackHandle {
+                pack: pack.into_owned(),
+            })),
+            Err(e) => {
+                set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string());
+                ptr::null_mut()
+            }
         }
-        Box::into_raw(Box::new(SubAnimPackHandle {
-            bytes: slice.to_vec(),
-        }))
     })) {
         Ok(p) => p,
         Err(_) => {
@@ -234,16 +236,13 @@ pub unsafe extern "C" fn sub_animpack_sample_pose(
         }
         // SAFETY: aligned live handle from open, disjoint from the exclusive output.
         let h = unsafe { &*handle };
-        let pack = match open_pack(&h.bytes) {
-            Ok(p) => p,
-            Err(e) => return set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string()),
-        };
+        let pack = &h.pack;
         let jn = pack.skeleton.joints.len();
         if out_len < jn {
             return set_error(SUB_ANIMPACK_ERR_ARG, "out_poses buffer too small".into());
         }
         let mut local = vec![JointTransform::default(); jn];
-        if let Err(e) = sample_pose(&pack, clip_idx, time_s, &mut local) {
+        if let Err(e) = sample_pose(pack, clip_idx, time_s, &mut local) {
             return set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string());
         }
         for (i, jt) in local.iter().enumerate() {
@@ -279,16 +278,13 @@ pub unsafe extern "C" fn sub_animpack_sample_fk(
         }
         // SAFETY: aligned live handle from open, disjoint from the exclusive output.
         let h = unsafe { &*handle };
-        let pack = match open_pack(&h.bytes) {
-            Ok(p) => p,
-            Err(e) => return set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string()),
-        };
+        let pack = &h.pack;
         let jn = pack.skeleton.joints.len();
         if out_joint_len < jn {
             return set_error(SUB_ANIMPACK_ERR_ARG, "out_mats16 buffer too small".into());
         }
         let mut mats = vec![Mat4::IDENTITY; jn];
-        if let Err(e) = sample_pose_fk(&pack, clip_idx, time_s, &mut mats) {
+        if let Err(e) = sample_pose_fk(pack, clip_idx, time_s, &mut mats) {
             return set_error(SUB_ANIMPACK_ERR_CODEC, e.to_string());
         }
         for (j, m) in mats.iter().enumerate() {
@@ -315,14 +311,21 @@ fn rejects_unrepresentable_extents_and_misalignment() {
             SUB_ANIMPACK_ERR_ARG
         );
         let mut out = MaybeUninit::<SubAnimJointPose>::uninit();
-        let handle = SubAnimPackHandle { bytes: vec![] };
         assert_eq!(
-            sub_animpack_sample_pose(&handle, 0, 0., out.as_mut_ptr(), usize::MAX),
+            sub_animpack_encode_synthetic(1, 1, 0, storage.as_mut_ptr()),
+            0
+        );
+        let buf = storage.assume_init();
+        let handle = sub_animpack_open(buf.data, buf.len);
+        sub_animpack_free(buf);
+        assert!(!handle.is_null());
+        assert_eq!(
+            sub_animpack_sample_pose(handle, 0, 0., out.as_mut_ptr(), usize::MAX),
             SUB_ANIMPACK_ERR_ARG
         );
         assert_eq!(
             sub_animpack_sample_fk(
-                &handle,
+                handle,
                 0,
                 0.,
                 out.as_mut_ptr().cast::<u8>().add(1).cast(),
@@ -330,6 +333,7 @@ fn rejects_unrepresentable_extents_and_misalignment() {
             ),
             SUB_ANIMPACK_ERR_ARG
         );
+        sub_animpack_close(handle);
     }
 }
 

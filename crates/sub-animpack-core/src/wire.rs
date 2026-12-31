@@ -1,10 +1,11 @@
 //! Little-endian `SAP1` binary container encoder, zero-copy view, and O(1) seek evaluator.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::codec::{decode_seek_block, encode_seek_block};
+use crate::codec::{decode_fixed, decode_seek_block, encode_seek_block, stride};
 use crate::crc::crc32c;
 use crate::math::{vec3_lerp, Mat4};
 use crate::rig::{ClipEventInput, ClipInput, JointDef, JointKind, JointTransform, SkeletonDef};
@@ -67,6 +68,19 @@ pub struct SeekBlockEntry {
     pub keyframe_flags: u32,
 }
 
+#[derive(Clone, Debug)]
+struct CachedBlock {
+    entry: SeekBlockEntry,
+    joints: usize,
+    frames: usize,
+    decoded: Vec<JointTransform>,
+}
+
+#[cfg(feature = "std")]
+type Cache = alloc::sync::Arc<std::sync::Mutex<Option<CachedBlock>>>;
+#[cfg(not(feature = "std"))]
+type Cache = core::cell::RefCell<Option<CachedBlock>>;
+
 /// Decoded zero-copy view over an `SAP1` byte buffer.
 #[derive(Clone, Debug)]
 pub struct AnimPackView<'a> {
@@ -75,7 +89,8 @@ pub struct AnimPackView<'a> {
     pub clips: Vec<ClipEntry>,
     pub events: Vec<ClipEventInput>,
     blocks: Vec<Vec<SeekBlockEntry>>,
-    payload: &'a [u8],
+    payload: Cow<'a, [u8]>,
+    cache: Cache,
 }
 
 /// Batch pose request for [`sample_pose_batch`].
@@ -691,17 +706,30 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         clips,
         blocks,
         events,
-        payload: &bytes[payload_off_usize..payload_end_usize],
+        payload: Cow::Borrowed(&bytes[payload_off_usize..payload_end_usize]),
+        cache: Default::default(),
     })
 }
 
 impl AnimPackView<'_> {
-    /// Decode stored frames in order without applying playback looping.
-    pub fn decode_block(
+    /// Own the payload for handles that outlive the caller's input buffer.
+    pub fn into_owned(self) -> AnimPackView<'static> {
+        AnimPackView {
+            header: self.header,
+            skeleton: self.skeleton,
+            clips: self.clips,
+            events: self.events,
+            blocks: self.blocks,
+            payload: Cow::Owned(self.payload.into_owned()),
+            cache: self.cache,
+        }
+    }
+
+    fn block(
         &self,
         clip_idx: usize,
         block_idx: usize,
-    ) -> Result<Vec<JointTransform>, AnimError> {
+    ) -> Result<(SeekBlockEntry, usize, &[u8]), AnimError> {
         let clip = self.clips.get(clip_idx).ok_or(AnimError::ClipOutOfRange)?;
         let be = self
             .blocks
@@ -709,6 +737,9 @@ impl AnimPackView<'_> {
             .and_then(|b| b.get(block_idx))
             .ok_or(AnimError::CorruptStream("missing block"))?;
         let k = self.header.seek_block_frames as usize;
+        if !(8..=256).contains(&k) {
+            return Err(AnimError::CorruptStream("invalid block size"));
+        }
         let n = (clip.frame_count as usize)
             .saturating_sub(block_idx * k)
             .min(k);
@@ -719,6 +750,16 @@ impl AnimPackView<'_> {
         {
             return Err(AnimError::CorruptStream("block mode differs from header"));
         }
+        Ok((*be, n, bytes))
+    }
+
+    /// Decode stored frames in order without applying playback looping.
+    pub fn decode_block(
+        &self,
+        clip_idx: usize,
+        block_idx: usize,
+    ) -> Result<Vec<JointTransform>, AnimError> {
+        let (_, n, bytes) = self.block(clip_idx, block_idx)?;
         decode_seek_block(
             bytes,
             self.skeleton.joints.len(),
@@ -726,6 +767,72 @@ impl AnimPackView<'_> {
             self.header.codec_profile,
         )
     }
+
+    fn frame(
+        &self,
+        ci: usize,
+        f: usize,
+        out: &mut [JointTransform],
+        frac: f32,
+    ) -> Result<(), AnimError> {
+        let k = self.header.seek_block_frames as usize;
+        let (entry, n, bytes) = self.block(ci, f / k)?;
+        let jn = out.len();
+        let base = (f % k) * jn;
+        let profile = self.header.codec_profile;
+        if profile != CodecProfile::LogMapRans {
+            let size = stride(profile);
+            if bytes.len() != n * jn * size {
+                return Err(AnimError::CorruptStream("invalid fixed block size"));
+            }
+            let slice = &bytes[base * size..(base + jn) * size];
+            if frac == 0. {
+                return decode_fixed(slice, profile, out);
+            }
+            // Avoid a heap allocation even for interpolation on large rigs.
+            let mut tmp = [JointTransform::default(); 32];
+            for (dst, src) in out.chunks_mut(32).zip(slice.chunks(32 * size)) {
+                decode_fixed(src, profile, &mut tmp[..dst.len()])?;
+                interpolate(dst, &tmp, frac)?;
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "std")]
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(feature = "std"))]
+        let mut cache = self.cache.borrow_mut();
+        let cached = match cache.as_ref() {
+            Some(block) if block.entry == entry && block.joints == jn && block.frames == n => block,
+            _ => cache.insert(CachedBlock {
+                entry,
+                joints: jn,
+                frames: n,
+                decoded: decode_seek_block(bytes, jn, n, profile)?,
+            }),
+        };
+        let src = &cached.decoded[base..base + jn];
+        if frac == 0. {
+            out.copy_from_slice(src);
+            Ok(())
+        } else {
+            interpolate(out, src, frac)
+        }
+    }
+}
+
+fn interpolate(
+    out: &mut [JointTransform],
+    src: &[JointTransform],
+    frac: f32,
+) -> Result<(), AnimError> {
+    for (a, b) in out.iter_mut().zip(src) {
+        a.translation = vec3_lerp(a.translation, b.translation, frac);
+        a.rotation = a.rotation.slerp(b.rotation, frac);
+        if !a.valid() {
+            return Err(AnimError::CorruptStream("invalid interpolated pose"));
+        }
+    }
+    Ok(())
 }
 
 /// Decode a pose at `time_s` in `O(1)` seek-block time into `out_local`.
@@ -774,38 +881,12 @@ pub fn sample_pose(
     if !(8..=256).contains(&k) {
         return Err(AnimError::CorruptStream("invalid block size"));
     }
-    let b0 = f0 / k;
-    let b1 = f1 / k;
-
-    let decode_blk =
-        |idx| -> Result<_, AnimError> { Ok((idx * k, pack.decode_block(clip_idx as usize, idx)?)) };
-
-    let (start0, frames0) = decode_blk(b0)?;
-    let local0 = &frames0[(f0 - start0) * jn..(f0 - start0 + 1) * jn];
-    if f0 == f1 || frac <= 0.0 {
-        out_local[..jn].copy_from_slice(local0);
-        return Ok(());
+    if !(1..=MAX_JOINTS).contains(&jn) {
+        return Err(AnimError::AllocationLimit);
     }
-    if b0 == b1 {
-        let local1 = &frames0[(f1 - start0) * jn..(f1 - start0 + 1) * jn];
-        for j in 0..jn {
-            out_local[j] = JointTransform {
-                translation: vec3_lerp(local0[j].translation, local1[j].translation, frac),
-                rotation: local0[j].rotation.slerp(local1[j].rotation, frac),
-            };
-        }
-    } else {
-        let (start1, frames1) = decode_blk(b1)?;
-        let local1 = &frames1[(f1 - start1) * jn..(f1 - start1 + 1) * jn];
-        for j in 0..jn {
-            out_local[j] = JointTransform {
-                translation: vec3_lerp(local0[j].translation, local1[j].translation, frac),
-                rotation: local0[j].rotation.slerp(local1[j].rotation, frac),
-            };
-        }
-    }
-    if out_local[..jn].iter().any(|jt| !jt.valid()) {
-        return Err(AnimError::CorruptStream("invalid interpolated pose"));
+    pack.frame(clip_idx as usize, f0, &mut out_local[..jn], 0.)?;
+    if frac > 0. && f1 != f0 {
+        pack.frame(clip_idx as usize, f1, &mut out_local[..jn], frac)?;
     }
     Ok(())
 }

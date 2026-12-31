@@ -96,6 +96,9 @@ impl SkeletonDef {
             ));
         }
         for i in 0..n {
+            if !local[i].valid() {
+                return Err(AnimError::InvalidParameter("invalid local transform"));
+            }
             let m_local = local[i].rotation.to_mat4(local[i].translation);
             let p = self.joints[i].parent;
             out_model[i] = if p == NO_PARENT {
@@ -106,6 +109,33 @@ impl SkeletonDef {
                 }
                 out_model[p as usize].mul_mat(m_local)
             };
+            if out_model[i].translation().iter().any(|v| !v.is_finite()) {
+                return Err(AnimError::InvalidParameter("non-finite model position"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate consecutive complete local poses in frame-major order.
+    /// Each output frame contains one column-major matrix per joint.
+    pub fn compute_fk_batch(
+        &self,
+        local: &[JointTransform],
+        out: &mut [Mat4],
+    ) -> Result<(), AnimError> {
+        self.validate()?;
+        if !local.len().is_multiple_of(self.joints.len()) || local.len() != out.len() {
+            return Err(AnimError::InvalidParameter("invalid FK batch dimensions"));
+        }
+        if local.iter().any(|jt| !jt.valid()) {
+            return Err(AnimError::InvalidParameter("invalid local transform"));
+        }
+        crate::simd::fk_batch(self, local, out)?;
+        if out
+            .iter()
+            .any(|m| m.translation().iter().any(|v| !v.is_finite()))
+        {
+            return Err(AnimError::InvalidParameter("non-finite model position"));
         }
         Ok(())
     }

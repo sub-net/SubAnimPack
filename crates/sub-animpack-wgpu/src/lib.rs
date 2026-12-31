@@ -104,7 +104,7 @@ fn validate_vertices(verts: &[SkinVertexIn], joints: u32) -> Result<(), WgpuErro
 
 impl GpuSkinner {
     pub async fn new_async() -> Result<Self, WgpuError> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -310,6 +310,36 @@ mod tests {
         let mut v = SkinVertexIn::zeroed();
         v.joints[3] = 3;
         assert!(validate_vertices(&[v], 3).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a compute adapter"]
+    fn repeated_skinning_separates_instances() {
+        let gpu = GpuSkinner::new().unwrap();
+        let mut shifted = Mat4::IDENTITY;
+        shifted.cols[3] = [3., -4., 5., 1.];
+        let verts =
+            [[2., 0., 0., 1.], [0., -3., 0., 1.], [0., 0., 4., 1.]].map(|pos| SkinVertexIn {
+                pos,
+                normal: [0., 0., 1., 0.],
+                weights: [1., 0., 0., 0.],
+                joints: [0; 4],
+            });
+        for _ in 0..2 {
+            let result = gpu
+                .skin_batch(&[Mat4::IDENTITY, shifted], 1, 2, &verts)
+                .unwrap();
+            assert_eq!(result.len(), 6);
+            for (i, v) in verts.iter().enumerate() {
+                assert_eq!(result[i].pos, v.pos);
+                assert_eq!(
+                    result[i + 3].pos,
+                    [v.pos[0] + 3., v.pos[1] - 4., v.pos[2] + 5., 1.]
+                );
+                assert_eq!(result[i + 3].normal, v.normal);
+            }
+        }
     }
 
     #[test]

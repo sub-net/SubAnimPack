@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::hint::black_box;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
@@ -245,6 +246,22 @@ fn cmd_info_verify(args: &[String], verify_only: bool) {
     }
 }
 
+fn rate(iters: usize, units: usize, mut run: impl FnMut(usize)) -> f64 {
+    let start = Instant::now();
+    for i in 0..iters {
+        run(i);
+    }
+    (iters * units) as f64 / start.elapsed().as_secs_f64().max(1e-9)
+}
+
+fn sample_rate(pack: &AnimPackView<'_>, fc: usize) -> f64 {
+    let mut pose = vec![JointTransform::default(); pack.skeleton.joints.len()];
+    rate(2000, 1, |i| {
+        sample_pose(pack, 0, black_box((i % fc) as f32 / 30.), &mut pose).unwrap();
+        black_box(&pose);
+    })
+}
+
 fn cmd_bench(args: &[String]) {
     let json = args.iter().any(|a| a == "--json");
     let skel = synthetic_rig(19, false);
@@ -259,62 +276,132 @@ fn cmd_bench(args: &[String]) {
         frames: &frames,
         events: &[],
     };
-    let blob_lm = encode_pack(
-        &skel,
-        std::slice::from_ref(&clip),
-        &EncodeOptions::default(),
-    )
-    .unwrap();
-    let blob_s3 = encode_pack(
-        &skel,
-        &[clip],
-        &EncodeOptions {
-            profile: CodecProfile::Smallest3_48B,
-            contract: ErrorContract::FastSmallest3 {
+    let encode = |profile, transform_ortho| {
+        let contract = match profile {
+            CodecProfile::LogMapRans => EncodeOptions::default().contract,
+            CodecProfile::Smallest3_48B => ErrorContract::FastSmallest3 {
                 bits_per_component: 14,
             },
-            ..EncodeOptions::default()
+            CodecProfile::Smallest3_32B => ErrorContract::FastSmallest3 {
+                bits_per_component: 10,
+            },
+        };
+        encode_pack(
+            &skel,
+            std::slice::from_ref(&clip),
+            &EncodeOptions {
+                profile,
+                contract,
+                transform_ortho,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let lm = encode(CodecProfile::LogMapRans, false);
+    let s48 = encode(CodecProfile::Smallest3_48B, false);
+    let pack = open_pack(&lm).unwrap();
+    let lm_ps = sample_rate(&pack, fc);
+    let s48_ps = sample_rate(&open_pack(&s48).unwrap(), fc);
+    let s32 = encode(CodecProfile::Smallest3_32B, false);
+    let dct = encode(CodecProfile::LogMapRans, true);
+    let dct_pack = open_pack(&dct).unwrap();
+    let s32_ps = sample_rate(&open_pack(&s32).unwrap(), fc);
+    let lm_encode = rate(8, fc, |_| {
+        black_box(encode(CodecProfile::LogMapRans, false));
+    });
+    let dct_encode = rate(8, fc, |_| {
+        black_box(encode(CodecProfile::LogMapRans, true));
+    });
+    let dct_decode = rate(16, fc, |_| {
+        for block in 0..dct_pack.clips[0].block_count {
+            black_box(dct_pack.decode_block(0, block as usize).unwrap());
+        }
+    });
+    let residuals: Vec<u32> = (0..16384u32)
+        .map(|i| if i % 7 == 0 { i * 3 } else { i % 32 })
+        .collect();
+    let encoded = rans::encode_u32_residuals(&residuals);
+    let rans_enc = rate(24, residuals.len(), |_| {
+        black_box(rans::encode_u32_residuals(&residuals));
+    });
+    let rans_dec = rate(24, residuals.len(), |_| {
+        black_box(rans::decode_u32_residuals(&encoded, residuals.len()).unwrap());
+    });
+    let mut models = vec![Mat4::IDENTITY; frames.len()];
+    let fk = rate(2400, 1, |i| {
+        let start = (i % fc) * 19;
+        skel.compute_fk(&frames[start..start + 19], &mut models[..19])
+            .unwrap();
+        black_box(&models[..19]);
+    });
+    let fk_batch = rate(20, fc, |_| {
+        skel.compute_fk_batch(&frames, &mut models).unwrap();
+        black_box(&models);
+    });
+    let reqs: Vec<_> = (0..fc)
+        .map(|i| PoseRequest {
+            clip_idx: 0,
+            time_s: i as f32 / 30.,
+        })
+        .collect();
+    let mut soa = PoseBatchSoA::default();
+    let batch = rate(20, fc, |_| {
+        sample_pose_batch(&pack, &reqs, &mut soa).unwrap();
+        black_box(&soa);
+    });
+    let big = synthetic_rig(128, true);
+    let big_frames = synthetic_clip_frames(&big, fc, 30.);
+    let large = encode_pack(
+        &big,
+        &[ClipInput {
+            frames: &big_frames,
+            ..clip
+        }],
+        &EncodeOptions {
+            contract: ErrorContract::WorstCasePerJoint { pos_tol_m: 1e-3 },
+            ..Default::default()
         },
     )
     .unwrap();
-    let pack_lm = open_pack(&blob_lm).unwrap();
-    let pack_s3 = open_pack(&blob_s3).unwrap();
-    let mut pose = vec![JointTransform::default(); 19];
-
-    let iters = 2000usize;
-    let t0 = Instant::now();
-    for k in 0..iters {
-        sample_pose(&pack_lm, 0, (k % fc) as f32 / 30.0, &mut pose).unwrap();
-    }
-    let lm_ps = iters as f64 / t0.elapsed().as_secs_f64().max(1e-9);
-
-    let t1 = Instant::now();
-    for k in 0..iters {
-        sample_pose(&pack_s3, 0, (k % fc) as f32 / 30.0, &mut pose).unwrap();
-    }
-    let s3_ps = iters as f64 / t1.elapsed().as_secs_f64().max(1e-9);
-
+    let large_ps = sample_rate(&open_pack(&large).unwrap(), fc);
     #[cfg(feature = "gpu")]
-    let _gpu_note = sub_animpack_wgpu::SHADER_MODULES.len();
-
-    let raw_bytes = fc * 19 * 28;
+    black_box(sub_animpack_wgpu::SHADER_MODULES);
+    let sizes = [
+        ("logmap_bytes", lm.len()),
+        ("s3_48_bytes", s48.len()),
+        ("raw_bytes", fc * 19 * 28),
+        ("s3_32_bytes", s32.len()),
+        ("dct_bytes", dct.len()),
+        ("logmap_128_bytes", large.len()),
+    ];
+    let rates = [
+        ("logmap_poses_per_s", lm_ps),
+        ("s3_48_poses_per_s", s48_ps),
+        ("s3_32_poses_per_s", s32_ps),
+        ("logmap_encode_poses_per_s", lm_encode),
+        ("dct_encode_poses_per_s", dct_encode),
+        ("dct_decode_poses_per_s", dct_decode),
+        ("rans_encode_values_per_s", rans_enc),
+        ("rans_decode_values_per_s", rans_dec),
+        ("fk_poses_per_s", fk),
+        ("fk_batch_poses_per_s", fk_batch),
+        ("batch_poses_per_s", batch),
+        ("logmap_128_poses_per_s", large_ps),
+    ];
+    let fields = sizes
+        .iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .chain(rates.iter().map(|(k, v)| (k, format!("{v:.1}"))));
     if json {
-        println!(
-            "{{\"logmap_bytes\":{},\"s3_48_bytes\":{},\"raw_bytes\":{},\"logmap_poses_per_s\":{lm_ps:.1},\"s3_48_poses_per_s\":{s3_ps:.1}}}",
-            blob_lm.len(),
-            blob_s3.len(),
-            raw_bytes
-        );
+        let fields: Vec<_> = fields
+            .map(|(key, value)| format!(r#""{key}":{value}"#))
+            .collect();
+        println!("{{{}}}", fields.join(","));
     } else {
-        println!(
-            "bench: logmap={}B ({:.2}x) {:.0} poses/s | s3_48={}B ({:.2}x) {:.0} poses/s",
-            blob_lm.len(),
-            raw_bytes as f64 / blob_lm.len() as f64,
-            lm_ps,
-            blob_s3.len(),
-            raw_bytes as f64 / blob_s3.len() as f64,
-            s3_ps
-        );
+        for (key, value) in fields {
+            println!("{key} = {value}");
+        }
     }
 }
 

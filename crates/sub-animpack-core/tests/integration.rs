@@ -396,7 +396,7 @@ fn decoded_dct_and_thinned_fk_and_leaf_rotation_obey_bounds() {
         let mut rec = [JointTransform::default(); 19];
         let mut a = [[0.; 3]; 19];
         let mut b = a;
-        for (t, frame) in frames.chunks_exact(19).enumerate() {
+        for (t, frame) in frames.as_chunks::<19>().0.iter().enumerate() {
             sample_pose(&pack, 0, t as f32 / 30., &mut rec).unwrap();
             rig.compute_fk_positions(frame, &mut a);
             rig.compute_fk_positions(&rec, &mut b);
@@ -478,5 +478,66 @@ fn right_handed_parent_rotation_preserves_pivot_and_axes() {
             .zip([[3., -4., 5.], [3., -2., 5.], [6., -4., 5.], [3., -4., 9.]])
     {
         assert!(vec3_dist(got, want) < 1e-6);
+    }
+}
+
+#[test]
+fn cached_random_access_matches_block_decode_at_clip_and_block_boundaries() {
+    let rig = synthetic_rig(35, true);
+    let a = synthetic_clip_frames(&rig, 67, 30.);
+    let b = synthetic_clip_frames(&rig, 67, 55.);
+    for profile in [
+        CodecProfile::LogMapRans,
+        CodecProfile::Smallest3_32B,
+        CodecProfile::Smallest3_48B,
+    ] {
+        let bytes = encode_pack(
+            &rig,
+            &[clip(&a), clip(&b)],
+            &EncodeOptions {
+                profile,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pack = open_pack(&bytes).unwrap();
+        let mut out = [JointTransform::default(); 35];
+        for ci in [0, 1, 0] {
+            let frames: Vec<_> = (0..3)
+                .flat_map(|i| pack.decode_block(ci, i).unwrap())
+                .collect();
+            for frame in [65, 31, 63, 0, 66, 33, 1, 32, 31] {
+                sample_pose(&pack, ci as u32, frame as f32 / 30., &mut out).unwrap();
+                assert_eq!(out, frames[frame * 35..frame * 35 + 35]);
+                if frame == 31 || frame == 63 {
+                    let t = (frame as f32 + 0.5) / 30.;
+                    sample_pose(&pack, ci as u32, t, &mut out).unwrap();
+                    for j in 0..35 {
+                        let x = frames[frame * 35 + j];
+                        let y = frames[(frame + 1) * 35 + j];
+                        let frac = t * 30. - frame as f32;
+                        assert_eq!(
+                            out[j].translation,
+                            vec3_lerp(x.translation, y.translation, frac)
+                        );
+                        assert_eq!(out[j].rotation, x.rotation.slerp(y.rotation, frac));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fk_rejects_nonfinite_inputs_and_accumulation_overflow() {
+    let rig = synthetic_rig(2, false);
+    for value in [f32::NAN, f32::MAX] {
+        let local = [JointTransform {
+            translation: [value, 0., 0.],
+            rotation: Quat::IDENTITY,
+        }; 32];
+        let mut out = [Mat4::IDENTITY; 32];
+        assert!(rig.compute_fk(&local, &mut out).is_err());
+        assert!(rig.compute_fk_batch(&local, &mut out).is_err());
     }
 }

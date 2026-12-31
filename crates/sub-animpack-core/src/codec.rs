@@ -1,6 +1,6 @@
 //! Independent log-map and fixed-width seek blocks.
-use crate::math::{vec3_dist, zigzag_decode, zigzag_encode, Mat4, Quat};
-use crate::rans::{decode_u32_residuals, encode_u32_residuals};
+use crate::math::{zigzag_encode, Mat4, Quat};
+use crate::rans::{decode_signed, encode_u32_residuals};
 use crate::rig::{JointTransform, SkeletonDef};
 use crate::{AnimError, CodecProfile, ErrorContract, MAX_JOINTS};
 use alloc::{vec, vec::Vec};
@@ -14,7 +14,24 @@ fn quantize(x: f32, step: f32) -> Result<i32, AnimError> {
     Ok(q as i32)
 }
 
-fn basis(n: usize) -> Vec<f32> {
+#[cfg(feature = "std")]
+fn basis(n: usize) -> alloc::sync::Arc<[f32]> {
+    use alloc::sync::Arc;
+    use std::sync::OnceLock;
+    // Bound the permanent cache to the common power-of-two block lengths.
+    static BASES: [OnceLock<Arc<[f32]>>; 6] = [const { OnceLock::new() }; 6];
+    if n.is_power_of_two() && (8..=256).contains(&n) {
+        BASES[n.trailing_zeros() as usize - 3]
+            .get_or_init(|| build_basis(n).into())
+            .clone()
+    } else {
+        build_basis(n).into()
+    }
+}
+#[cfg(not(feature = "std"))]
+use build_basis as basis;
+
+fn build_basis(n: usize) -> Vec<f32> {
     let nf = n as f64;
     let mut matrix = Vec::with_capacity(n * n);
     for k in 0..n {
@@ -36,9 +53,7 @@ fn transform(matrix: &[f32], input: &[f32], tracks: usize, inverse: bool) -> Vec
     for (i, row) in out.chunks_exact_mut(tracks).enumerate() {
         for (j, src) in input.chunks_exact(tracks).enumerate() {
             let scale = matrix[if inverse { j * n + i } else { i * n + j }];
-            for (dst, x) in row.iter_mut().zip(src) {
-                *dst += scale * x;
-            }
+            crate::simd::add_scaled(row, src, scale);
         }
     }
     out
@@ -53,7 +68,13 @@ fn predict(i: usize, last: f32, older: f32) -> f32 {
 }
 
 fn pose(a: &[f32], b: &[f32], alpha: f32, out: &mut [JointTransform]) -> Result<(), AnimError> {
-    for ((x, y), jt) in a.chunks_exact(6).zip(b.chunks_exact(6)).zip(out) {
+    for ((x, y), jt) in a
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<6>().0)
+        .zip(out)
+    {
         let at = |i: usize| x[i] + (y[i] - x[i]) * alpha;
         let r = [at(3), at(4), at(5)];
         if !r.iter().all(|v| v.abs() <= 4.) {
@@ -109,7 +130,9 @@ fn chord2(a: Quat, b: Quat) -> f64 {
 struct ErrorCheck<'a> {
     skeleton: &'a SkeletonDef,
     source: &'a [JointTransform],
-    positions: Vec<[f32; 3]>,
+    positions: [Vec<f32>; 3],
+    actual: [Vec<f32>; 3],
+    dist2: Vec<f32>,
     scratch: Vec<Mat4>,
     pos_tol: f32,
     chord_limit: f64,
@@ -118,16 +141,41 @@ struct ErrorCheck<'a> {
 impl ErrorCheck<'_> {
     fn error(&mut self, t: usize, local: &[JointTransform]) -> Result<f64, AnimError> {
         self.skeleton.compute_fk(local, &mut self.scratch)?;
+        let base = t * local.len();
+        for (i, m) in self.scratch.iter().enumerate() {
+            for (axis, value) in self.actual.iter_mut().zip(m.translation()) {
+                axis[i] = value;
+            }
+        }
+        let reference = self
+            .positions
+            .each_ref()
+            .map(|a| &a[base..base + local.len()]);
+        let actual = self.actual.each_ref().map(Vec::as_slice);
+        crate::simd::distances(reference, actual, &mut self.dist2);
         let mut worst = 0f64;
-        for (j, (joint, m)) in local.iter().zip(&self.scratch).enumerate() {
-            let idx = t * local.len() + j;
-            let dist = vec3_dist(self.positions[idx], m.translation());
-            if !dist.is_finite() {
+        for (j, joint) in local.iter().enumerate() {
+            let idx = base + j;
+            let dist2 = self.dist2[j];
+            if !dist2.is_finite() {
                 return Err(AnimError::InvalidParameter("non-finite FK distance"));
             }
-            let ratio = f64::from(dist) / f64::from(self.pos_tol);
+            let tol = f64::from(self.pos_tol);
+            let scaled = if dist2 < f32::MIN_POSITIVE || dist2 >= 0.99 * self.pos_tol * self.pos_tol
+            {
+                // Check borderline distances in f64, including subnormal squares.
+                (0..3)
+                    .map(|k| {
+                        let x = f64::from(reference[k][j]) - f64::from(actual[k][j]);
+                        x * x
+                    })
+                    .sum::<f64>()
+                    / (tol * tol)
+            } else {
+                f64::from(dist2) / (tol * tol)
+            };
             worst = worst
-                .max(ratio * ratio)
+                .max(scaled)
                 .max(chord2(self.source[idx].rotation, joint.rotation) / self.chord_limit);
         }
         Ok(worst)
@@ -193,15 +241,21 @@ pub fn encode_seek_block(
         steps.extend_from_slice(&[ps, ps, ps, rs, rs, rs]);
     }
     let mut scratch = vec![Mat4::IDENTITY; jn];
-    let mut positions = Vec::with_capacity(n * jn);
+    let mut positions: [Vec<f32>; 3] = core::array::from_fn(|_| Vec::with_capacity(n * jn));
     for frame in block_frames.chunks_exact(jn) {
         skel.compute_fk(frame, &mut scratch)?;
-        positions.extend(scratch.iter().map(|m| m.translation()));
+        for m in &scratch {
+            for (axis, v) in positions.iter_mut().zip(m.translation()) {
+                axis.push(v);
+            }
+        }
     }
     let mut check = ErrorCheck {
         skeleton: skel,
         source: block_frames,
         positions,
+        actual: core::array::from_fn(|_| vec![0.; jn]),
+        dist2: vec![0.; jn],
         scratch,
         pos_tol,
         chord_limit: {
@@ -213,7 +267,7 @@ pub fn encode_seek_block(
     let mut kept = vec![dct; n];
     kept[0] = true;
     kept[n - 1] = true;
-    let matrix = if dct { basis(n) } else { Vec::new() };
+    let matrix = if dct { basis(n) } else { Default::default() };
     if dct {
         curves = transform(&matrix, &curves, tracks, false);
     } else {
@@ -324,17 +378,9 @@ pub(crate) fn decode_fixed(
     if bytes.len() != out.len() * size {
         return Err(AnimError::CorruptStream("smallest3 block size mismatch"));
     }
-    for (jt, b) in out.iter_mut().zip(bytes.chunks_exact(size)) {
-        jt.translation =
-            core::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()));
-        jt.rotation = if size == 18 {
-            Quat::unpack_smallest3_48(b[12..].try_into().unwrap())
-        } else {
-            Quat::unpack_smallest3_32(b[12..].try_into().unwrap())
-        };
-        if !jt.valid() {
-            return Err(AnimError::CorruptStream("invalid smallest3 transform"));
-        }
+    crate::simd::unpack(bytes, size, out);
+    if out.iter().any(|jt| !jt.valid()) {
+        return Err(AnimError::CorruptStream("invalid smallest3 transform"));
     }
     Ok(())
 }
@@ -378,19 +424,21 @@ pub fn decode_seek_block(
         return Err(AnimError::CorruptStream("missing endpoint key"));
     }
     let steps = bytes[start..end]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b));
     if steps.clone().any(|s| !s.is_finite() || s <= 0.) {
         return Err(AnimError::CorruptStream("invalid quantization step"));
     }
-    let residuals = decode_u32_residuals(&bytes[end..], tracks * keys.len())?;
+    let residuals = decode_signed(&bytes[end..], tracks * keys.len())?;
     let mut values = vec![0.; residuals.len()];
     for (tr, (step, track)) in steps.zip(residuals.chunks_exact(keys.len())).enumerate() {
         let (mut last, mut older) = (0., 0.);
         for (i, &r) in track.iter().enumerate() {
             let pred = if dct { 0. } else { predict(i, last, older) };
             older = last;
-            last = pred + zigzag_decode(r) as f32 * step;
+            last = pred + r as f32 * step;
             values[i * tracks + tr] = last;
         }
     }

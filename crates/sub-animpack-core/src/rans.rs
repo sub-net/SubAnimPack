@@ -183,6 +183,33 @@ pub fn encode_u32_residuals(values: &[u32]) -> Vec<u8> {
 
 /// Decode `expected_count` `u32` ZigZag residuals from an interleaved rANS stream.
 pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u32>, AnimError> {
+    decode_residuals(
+        bytes,
+        expected_count,
+        |v| v,
+        |classes, out| {
+            for (c, v) in classes.iter().zip(out) {
+                *v = u32::from(*c);
+            }
+        },
+    )
+}
+
+pub(crate) fn decode_signed(bytes: &[u8], expected_count: usize) -> Result<Vec<i32>, AnimError> {
+    decode_residuals(
+        bytes,
+        expected_count,
+        crate::zigzag_decode,
+        crate::simd::signed_literals,
+    )
+}
+
+fn decode_residuals<T: Copy + Default>(
+    bytes: &[u8],
+    expected_count: usize,
+    convert: impl Fn(u32) -> T,
+    literals: impl Fn(&[u8], &mut [T]),
+) -> Result<Vec<T>, AnimError> {
     if bytes.len() < 5 {
         return Err(AnimError::TruncatedInput);
     }
@@ -244,41 +271,19 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
         return Err(AnimError::CorruptStream("rANS stream length mismatch"));
     }
 
-    let mut cdf = [0u16; NUM_CLASSES + 1];
-    let mut lut = [0u8; PROB_SCALE as usize];
-    for i in 0..NUM_CLASSES {
-        let start = cdf[i];
-        let f = freqs[i];
-        cdf[i + 1] = start + f;
-        for slot in &mut lut[start as usize..(start + f) as usize] {
-            *slot = i as u8;
+    let mut start = 0usize;
+    let mut lut = [0u32; PROB_SCALE as usize];
+    for (sym, &freq) in freqs.iter().enumerate() {
+        if freq != 0 {
+            let end = start + freq as usize;
+            lut[start..end].fill(((sym as u32) << 24) | (u32::from(freq - 1) << 12) | start as u32);
+            start = end;
         }
     }
-
-    let mut word_idx = 0usize;
+    let mut words = bytes[pos..extra_start].as_chunks::<2>().0.iter();
     let mut classes = vec![0u8; n];
-    for (i, cls_slot) in classes.iter_mut().enumerate() {
-        let lane = i & 3;
-        let x = states[lane];
-        let slot = (x & (PROB_SCALE - 1)) as usize;
-        let sym = lut[slot];
-        let freq = u32::from(freqs[sym as usize]);
-        let start = u32::from(cdf[sym as usize]);
-        let mut next_x = freq * (x >> PROB_BITS) + (slot as u32) - start;
-        if next_x < RANS_L {
-            if word_idx >= word_cnt {
-                return Err(AnimError::TruncatedInput);
-            }
-            let off = pos + word_idx * 2;
-            let w = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-            word_idx += 1;
-            next_x = (next_x << 16) | u32::from(w);
-        }
-        states[lane] = next_x;
-        *cls_slot = sym;
-    }
-
-    if word_idx != word_cnt || states != [RANS_L; 4] {
+    crate::simd::rans_classes(&mut states, &lut, &mut words, &mut classes)?;
+    if words.len() != 0 || states != [RANS_L; 4] {
         return Err(AnimError::CorruptStream(
             "unused words or invalid terminal state",
         ));
@@ -288,8 +293,13 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
     let mut epos = 0usize;
     let mut bit_acc = 0u64;
     let mut bit_cnt = 0u32;
-    let mut out = Vec::with_capacity(n);
-    for cls in classes {
+    // Expand literal classes in parallel. Patch exponent classes only.
+    let mut out = vec![T::default(); n];
+    literals(&classes, &mut out);
+    for (i, &cls) in classes.iter().enumerate() {
+        if cls < 64 {
+            continue;
+        }
         let need = u32::from(extra_bit_count(cls));
         while bit_cnt < need {
             if epos >= extra_bytes.len() {
@@ -311,7 +321,7 @@ pub fn decode_u32_residuals(bytes: &[u8], expected_count: usize) -> Result<Vec<u
             bit_cnt -= need;
         }
         let (_, val) = join_class(cls, extra);
-        out.push(val);
+        out[i] = convert(val);
     }
     if epos != extra_len || bit_acc != 0 {
         return Err(AnimError::CorruptStream("unused extra bits"));

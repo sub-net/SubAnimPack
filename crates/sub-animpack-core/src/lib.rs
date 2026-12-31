@@ -3,8 +3,11 @@
 
 #![no_std]
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
-
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+mod simd;
 
 pub mod codec;
 pub mod crc;

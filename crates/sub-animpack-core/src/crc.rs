@@ -24,6 +24,10 @@ const CRC32C_TABLE: [u32; 256] = build_table();
 
 #[inline]
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    crate::simd::crc(bytes)
+}
+
+pub(crate) fn scalar(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
         crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
