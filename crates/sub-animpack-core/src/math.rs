@@ -161,7 +161,7 @@ impl Quat {
             .normalize();
         }
         let theta = libm::acosf(dot.clamp(-1.0, 1.0));
-        let (sin_t, _) = libm::sincosf(theta);
+        let sin_t = libm::sinf(theta);
         let wa = libm::sinf((1.0 - t) * theta) / sin_t;
         let wb = libm::sinf(t * theta) / sin_t;
         Self {

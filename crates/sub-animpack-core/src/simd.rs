@@ -151,10 +151,9 @@ fn unpack_scalar(bytes: &[u8], size: usize, out: &mut [JointTransform]) {
 }
 pub(crate) fn unpack(bytes: &[u8], size: usize, out: &mut [JointTransform]) {
     assert!(matches!(size, 16 | 18) && bytes.len() / size == out.len());
-    assert!(bytes.len() >= out.len().saturating_mul(size));
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    if enabled(16) && out.len() >= 16 && avx512() {
-        // SAFETY: checked AVX-512F+BW+VL, validated 16/18-byte input stride and
+    if enabled(16) && out.len() >= 16 && available!("avx512f") {
+        // SAFETY: checked AVX-512F, validated 16/18-byte input stride and
         // non-overlapping output, only complete groups are gathered.
         return unsafe { unpack_wide(bytes, size, out) };
     }
@@ -418,7 +417,7 @@ mod native {
 // Gather the packed fields directly. For 48-bit records the overlapping
 // second read ends at byte 18, including on the very last record.
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f")]
 unsafe fn unpack_wide(bytes: &[u8], size: usize, out: &mut [JointTransform]) {
     use core::arch::x86_64::*;
     let offsets = _mm512_mullo_epi32(
@@ -1162,7 +1161,7 @@ fn predict_scalar(
     all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
 ))]
 macro_rules! predict_kernel {
-    ($name:ident,$isa:literal,$n:literal,$load:path,$store:path,$iload:path,$splat:path,$isplat:path,$mul:path,$add:path,$sub:path,$cvti:path) => {
+    ($name:ident,$isa:literal,$n:literal,$load:path,$store:path,$iload:path,$splat:path,$mul:path,$add:path,$sub:path,$cvti:path) => {
         #[target_feature(enable = $isa)]
         unsafe fn $name(
             residuals: &[i32],
@@ -1214,7 +1213,6 @@ predict_kernel!(
     core::arch::x86_64::_mm512_storeu_ps,
     core::arch::x86_64::_mm512_loadu_si512,
     core::arch::x86_64::_mm512_set1_ps,
-    core::arch::x86_64::_mm512_set1_epi32,
     core::arch::x86_64::_mm512_mul_ps,
     core::arch::x86_64::_mm512_add_ps,
     core::arch::x86_64::_mm512_sub_ps,
@@ -1229,7 +1227,6 @@ predict_kernel!(
     core::arch::x86_64::_mm256_storeu_ps,
     core::arch::x86_64::_mm256_loadu_si256,
     core::arch::x86_64::_mm256_set1_ps,
-    core::arch::x86_64::_mm256_set1_epi32,
     core::arch::x86_64::_mm256_mul_ps,
     core::arch::x86_64::_mm256_add_ps,
     core::arch::x86_64::_mm256_sub_ps,
@@ -1244,7 +1241,6 @@ predict_kernel!(
     core::arch::x86_64::_mm_storeu_ps,
     core::arch::x86_64::_mm_loadu_si128,
     core::arch::x86_64::_mm_set1_ps,
-    core::arch::x86_64::_mm_set1_epi32,
     core::arch::x86_64::_mm_mul_ps,
     core::arch::x86_64::_mm_add_ps,
     core::arch::x86_64::_mm_sub_ps,
@@ -1259,7 +1255,6 @@ predict_kernel!(
     core::arch::aarch64::vst1q_f32,
     core::arch::aarch64::vld1q_s32,
     core::arch::aarch64::vdupq_n_f32,
-    core::arch::aarch64::vdupq_n_s32,
     core::arch::aarch64::vmulq_f32,
     core::arch::aarch64::vaddq_f32,
     core::arch::aarch64::vsubq_f32,
@@ -1274,7 +1269,6 @@ predict_kernel!(
     core::arch::wasm32::v128_store,
     core::arch::wasm32::v128_load,
     core::arch::wasm32::f32x4_splat,
-    core::arch::wasm32::i32x4_splat,
     core::arch::wasm32::f32x4_mul,
     core::arch::wasm32::f32x4_add,
     core::arch::wasm32::f32x4_sub,
