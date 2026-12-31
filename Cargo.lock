@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "sub-animpack-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-animpack-core",
  "sub-animpack-wgpu",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "sub-animpack-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
  "rayon",
@@ -792,14 +792,14 @@ dependencies = [
 
 [[package]]
 name = "sub-animpack-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-animpack-core",
 ]
 
 [[package]]
 name = "sub-animpack-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-animpack-core",
  "wasm-bindgen",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "sub-animpack-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "naga",
