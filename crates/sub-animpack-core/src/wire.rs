@@ -392,10 +392,13 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
     {
         return Err(AnimError::InvalidParameter("unaligned table offset"));
     }
+    let payload_off_usize =
+        usize::try_from(payload_offset).map_err(|_| AnimError::AllocationLimit)?;
     let payload_end = payload_offset
         .checked_add(payload_len)
         .ok_or(AnimError::AllocationLimit)?;
-    if payload_end as usize > bytes.len() {
+    let payload_end_usize = usize::try_from(payload_end).map_err(|_| AnimError::AllocationLimit)?;
+    if payload_end_usize > bytes.len() {
         return Err(AnimError::TruncatedInput);
     }
 
@@ -450,11 +453,12 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
     skeleton.validate()?;
 
     // Parse clip directory + block index tables.
-    let mut pos = clip_dir_offset as usize;
+    let mut pos = usize::try_from(clip_dir_offset).map_err(|_| AnimError::AllocationLimit)?;
     let mut clips = Vec::with_capacity(clip_count as usize);
     let mut blocks = Vec::with_capacity(clip_count as usize);
     for _ in 0..clip_count as usize {
-        if pos + 44 > bytes.len() {
+        let header_end = pos.checked_add(44).ok_or(AnimError::TruncatedInput)?;
+        if header_end > bytes.len() {
             return Err(AnimError::TruncatedInput);
         }
         let name_len = read_u16(bytes, pos) as usize;
@@ -470,20 +474,24 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         ];
         let event_start = read_u32(bytes, pos + 36);
         let ev_cnt = read_u32(bytes, pos + 40);
-        pos += 44;
-        if pos + name_len > bytes.len() {
+        pos = header_end;
+        let name_end = pos.checked_add(name_len).ok_or(AnimError::TruncatedInput)?;
+        if name_end > bytes.len() {
             return Err(AnimError::TruncatedInput);
         }
-        let name = core::str::from_utf8(&bytes[pos..pos + name_len])
+        let name = core::str::from_utf8(&bytes[pos..name_end])
             .map_err(|_| AnimError::CorruptStream("invalid UTF-8 clip name"))?
             .into();
-        pos += name_len;
+        pos = name_end;
         if frame_count == 0 || frame_count > MAX_FRAMES_PER_CLIP || block_count == 0 {
             return Err(AnimError::CorruptStream("invalid clip frame/block count"));
         }
         let bdir_off = usize::try_from(block_dir_offset).map_err(|_| AnimError::AllocationLimit)?;
+        let bdir_bytes = (block_count as usize)
+            .checked_mul(16)
+            .ok_or(AnimError::AllocationLimit)?;
         let bdir_end = bdir_off
-            .checked_add(block_count as usize * 16)
+            .checked_add(bdir_bytes)
             .ok_or(AnimError::TruncatedInput)?;
         if bdir_end > bytes.len() {
             return Err(AnimError::TruncatedInput);
@@ -541,7 +549,7 @@ pub fn open_pack(bytes: &[u8]) -> Result<AnimPackView<'_>, AnimError> {
         skeleton,
         clips,
         blocks,
-        payload: &bytes[payload_offset as usize..payload_end as usize],
+        payload: &bytes[payload_off_usize..payload_end_usize],
     })
 }
 

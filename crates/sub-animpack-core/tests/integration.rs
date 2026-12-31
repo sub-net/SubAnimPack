@@ -188,6 +188,13 @@ fn quaternion_singularity_o1_seek_and_adversarial() {
         sample_pose(&pack, 99, 0.0, &mut a).unwrap_err(),
         AnimError::ClipOutOfRange
     );
+
+    // Crafted u64 payload_offset > u32::MAX (with valid header CRC32C) must not truncate on wasm32.
+    let mut bad_off = blob.clone();
+    bad_off[36..44].copy_from_slice(&((1u64 << 32) + 64).to_le_bytes());
+    let new_crc = crc32c(&bad_off[0..60]);
+    bad_off[60..64].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(open_pack(&bad_off).is_err());
 }
 
 #[test]
