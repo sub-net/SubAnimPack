@@ -32,6 +32,53 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> String {
     })
 }
 
+fn create_temp_sibling(path: &std::path::Path) -> std::io::Result<(PathBuf, fs::File)> {
+    use std::io;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output path"))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let cand = parent.join(format!(
+            ".{}.tmp.{pid}.{stamp}.{attempt}",
+            file_name.to_string_lossy()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("failed to allocate unique temp file"))
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (tmp_path, mut file) = create_temp_sibling(path)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn cmd_pack(args: &[String]) {
     let mut profile = CodecProfile::LogMapRans;
     let mut out: Option<PathBuf> = None;
@@ -71,17 +118,19 @@ fn cmd_pack(args: &[String]) {
         frames: &frames,
         events: &[],
     };
-    let blob = encode_pack(
+    let blob = checked(encode_pack(
         &skel,
         &[clip],
         &EncodeOptions {
             profile,
             ..EncodeOptions::default()
         },
-    )
-    .unwrap();
+    ));
     if let Some(p) = out {
-        fs::write(&p, &blob).unwrap();
+        if let Err(e) = write_atomic(&p, &blob) {
+            eprintln!("error: failed to write {}: {e}", p.display());
+            process::exit(1);
+        }
     }
     let raw_bytes = 90 * 19 * 28;
     if json {
@@ -120,9 +169,27 @@ fn cmd_unpack(args: &[String]) {
     let pack = checked(open_pack(&bytes));
     let output = output.unwrap_or_else(|| usage());
     checked(verify(&pack));
-    let mut raw = BufWriter::new(checked(fs::File::create(output)));
-    let count = checked(unpack(&pack, &mut raw));
-    checked(raw.flush());
+    let (tmp_path, file) = checked(create_temp_sibling(&output));
+    let res = (|| -> std::io::Result<u64> {
+        let mut raw = BufWriter::new(file);
+        let count = unpack(&pack, &mut raw)?;
+        raw.flush()?;
+        let file = raw
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &output)?;
+        Ok(count)
+    })();
+    let count = match res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!("error: failed to write {}: {e}", output.display());
+            process::exit(1);
+        }
+    };
     println!("unpack: wrote {count} raw bytes");
 }
 
@@ -170,8 +237,22 @@ fn cmd_eval(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--input" => input = Some(PathBuf::from(next_val(args, &mut i, "--input"))),
-            "--clip" => clip_idx = next_val(args, &mut i, "--clip").parse().unwrap_or(0),
-            "--time" => time_s = next_val(args, &mut i, "--time").parse().unwrap_or(0.0),
+            "--clip" => {
+                clip_idx = next_val(args, &mut i, "--clip")
+                    .parse()
+                    .unwrap_or_else(|_| {
+                        eprintln!("error: invalid --clip value");
+                        process::exit(2);
+                    });
+            }
+            "--time" => {
+                time_s = next_val(args, &mut i, "--time")
+                    .parse()
+                    .unwrap_or_else(|_| {
+                        eprintln!("error: invalid --time value");
+                        process::exit(2);
+                    });
+            }
             "--json" => json = true,
             other => {
                 eprintln!("error: unknown flag {other}");
