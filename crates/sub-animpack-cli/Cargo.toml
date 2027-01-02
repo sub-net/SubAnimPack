@@ -23,4 +23,4 @@ gpu = ["dep:sub-animpack-wgpu"]
 
 [dependencies]
 sub-animpack-core = { path = "../sub-animpack-core", features = ["std"] }
-sub-animpack-wgpu = { version = "0.3.0", path = "../sub-animpack-wgpu", optional = true }
+sub-animpack-wgpu = { version = "0.3.1", path = "../sub-animpack-wgpu", optional = true }
